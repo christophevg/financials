@@ -1,11 +1,13 @@
-"""The TUI (steps 1–3): a scrollable ledger view — Textual App +
-DataTable, consuming build_view (the same composition as `list`; one
-composition, two renderers) — the step-2 readonly detail dialog, and
-the step-3 add dialog (`a`, implemented in tui/add.py).
+"""The TUI: a scrollable ledger view — Textual App + DataTable,
+consuming build_view (the same composition as `list`; one composition,
+two renderers) — the step-2 entry form and the step-3 add dialog
+(`a`, implemented in tui/add.py).
 
 Keys: up/down (j/k) move the row cursor one row; pageup/pagedown by
 page; home/end jump to the first/last row; q or escape quits; `a`
-opens the add dialog; enter opens the detail dialog on an entry row.
+opens the add dialog; space/enter opens the ENTRY FORM (Phase B — the
+editable replacement of the readonly detail dialog, tui/entry.py),
+`c` zero-prompt confirms, `C` opens the same form in confirm mode.
 The DataTable clamps at the first/last row by itself (no offset math
 here) and auto-scrolls the viewport when the cursor reaches a screen
 edge. The table holds the FULL committed history above the actuals
@@ -24,9 +26,14 @@ flush at the right edge. Rows are mixed-height (add_row height=2);
 only the initial-position scroll math needs line offsets — cursor,
 keys and dialogs stay row-based.
 
-Step 2: Enter on an entry row opens the readonly DetailScreen (the
-row's full data + a provenance status line); Esc/q closes it. The
-screen composes from the entry tuple so the editable step reuses it.
+Step 2: space/enter on an entry row opens the EntryScreen (the ONE
+form for actual/expected/rule-instance rows; group rollups refuse). It
+opens with nothing focused — space closes the preview, the first Tab
+starts the field walk; a save that changed something dispatches the
+family through the CLI cores (cmd_update / _move_to_expected /
+_commit_expected / commit_instance) and lands the cursor; Esc or an
+unchanged submit touches nothing. `C` opens the same form in
+confirm-mode on a pending row.
 
 Step 3: `a` opens the AddScreen form (native widgets; the validation
 and save rules are imported from the CLI modules). On save the table
@@ -43,7 +50,7 @@ from rich.text import Text
 from textual import events
 from textual.app import App, ComposeResult
 from textual.binding import Binding
-from textual.containers import Container, Grid
+from textual.containers import Container
 from textual.geometry import Size
 from textual.screen import ModalScreen
 from textual.widgets import DataTable, Input, Static
@@ -53,6 +60,7 @@ from financials.ledger_view import ViewRows, _fmt, build_view
 from financials.model import Transaction
 from financials.tui.actions import ActionError, confirm_row, delete_row, nudge_row
 from financials.tui.add import AddScreen
+from financials.tui.entry import EntryScreen
 
 _DASH = "—"
 
@@ -158,9 +166,7 @@ class LedgerTable(DataTable):
       self.scrollable_content_region.width - used - 2 * self.cell_padding,
       entry_col.content_width,
     )
-    self.virtual_size = Size(
-      entry_col.get_render_width(self) + used, self.virtual_size.height
-    )
+    self.virtual_size = Size(entry_col.get_render_width(self) + used, self.virtual_size.height)
     self.scroll_x = 0.0
 
   def _on_resize(self, event: events.Resize) -> None:
@@ -170,84 +176,6 @@ class LedgerTable(DataTable):
   def _on_show(self, event: events.Show) -> None:
     super()._on_show(event)
     self.fit_columns()
-
-
-class DetailScreen(ModalScreen[None]):
-  """Readonly detail dialog for one entry (step 2): the row's full data
-  plus a provenance status line. Composed from the entry tuple so the
-  next step (editable) reuses this screen. Esc/q dismisses."""
-
-  BINDINGS = [
-    Binding("escape", "dismiss_screen", "Terug", show=False),
-    Binding("q", "dismiss_screen", "Terug", show=False),
-    # space toggles: open → look → close (the finger is already on space).
-    Binding("space", "dismiss_screen", "Terug", show=False),
-  ]
-
-  DEFAULT_CSS = """
-  DetailScreen {
-    align: center middle;
-  }
-  #detail-dialog {
-    width: 60%;
-    height: auto;
-    max-height: 60%;
-    border: round $primary;
-    background: white;
-    padding: 1 2;
-  }
-  #detail-title {
-    text-style: bold;
-  }
-  #detail-grid {
-    layout: grid;
-    grid-size: 2 5;
-    height: 5;
-    grid-rows: 1fr 1fr;
-  }
-  #balance-grid {
-    layout: grid;
-    grid-size: 2 2;
-    height: 2;
-    grid-rows: 1fr 1fr;
-    margin-top: 2;
-    color: $text-muted;
-  }
-  #detail-status {
-    color: $text-muted;
-    margin-top: 0;
-  }
-  """
-
-  def __init__(self, entry: tuple, kind: str) -> None:
-    super().__init__()
-    self._entry = entry
-    self._kind = kind
-
-  def compose(self) -> ComposeResult:
-    t, checking, savings = _row_of(self._entry)
-    with Container(id="detail-dialog"):
-      yield Static("Transactie", id="detail-title")
-      yield Static(self._kind, id="detail-status")
-      with Grid(id="detail-grid"):
-        yield Static("Id", classes="label")
-        yield Static(t.id or _DASH)
-        yield Static("Datum", classes="label")
-        yield Static(t.date)
-        yield Static("Omschrijving", classes="label")
-        yield Static(escape(t.description))
-        yield Static("Categorie", classes="label")
-        yield Static(escape(t.category or _DASH))
-        yield Static("Verandering", classes="label")
-        yield Static(_amount_text(t.amount_eur))
-      with Grid(id="balance-grid"):
-        yield Static("Checking", classes="label")
-        yield Static(_balance_text(checking))
-        yield Static("Spaar", classes="label")
-        yield Static(_balance_text(savings))
-
-  def action_dismiss_screen(self) -> None:
-    self.dismiss(None)
 
 
 class DeleteModal(ModalScreen[tuple[str | None, str | None]]):
@@ -277,9 +205,6 @@ class DeleteModal(ModalScreen[tuple[str | None, str | None]]):
   }
   #delete-row {
     margin-bottom: 1;
-  }
-  #delete-confirm {
-    display: none;
   }
   """
 
@@ -406,9 +331,7 @@ class LedgerTUI(App[None]):
 
     # History-band rollups come pre-merged into view.history by
     # build_view (in-window rollups are seated in view.actuals).
-    history_rows: list[tuple] = [
-      (t, t.balance_checking, t.balance_savings) for t in view.history
-    ]
+    history_rows: list[tuple] = [(t, t.balance_checking, t.balance_savings) for t in view.history]
     history_rows.sort(key=lambda row: (row[0].date, row[0].id))
     for row in history_rows:
       self._add_entry(table, row, style="", kind=KIND_COMMITTED)
@@ -442,7 +365,7 @@ class LedgerTUI(App[None]):
     hint = (
       "↑/↓ of j/k: regel · PgUp/PgDn: pagina · Home/End: begin/eind · "
       "space/enter: openen · shift+↑/↓: datum ±1 · a: nieuw · c: bevestig · "
-      "bakspatie: verwijder · q: afsluiten"
+      "C: bevestig+ · bakspatie: verwijder · q: afsluiten"
     )
     lines = [f"[dim]{escape(line)}[/dim]" for line in view.footer]
     lines.append(f"[dim]{hint}[/dim]")
@@ -454,9 +377,7 @@ class LedgerTUI(App[None]):
     if focus_id and focus_id in table.row_ids:
       # Post-save landing: the cursor onto the new row (the viewport
       # follows; scroll math stays row-based here).
-      table.call_after_refresh(
-        self._focus_row, table, table.row_ids.index(focus_id)
-      )
+      table.call_after_refresh(self._focus_row, table, table.row_ids.index(focus_id))
     else:
       # Initial position: the PROJECTIE row at the bottom of the
       # viewport with the 10 lines above it starting at the top
@@ -545,18 +466,36 @@ class LedgerTUI(App[None]):
     amount = f"{t.amount_eur:+,.2f}" if t.amount_eur is not None else "—"
     return f"{t.id}  {t.date}  {t.description}  [{t.category}]  {amount}"
 
-  # --- the row actions (Phase A) ---------------------------------------------
+  # --- the row actions (Phase A) + the entry form (Phase B) --------------------
+
+  def _entry_screen(self, entry: tuple, *, mode: str) -> EntryScreen | None:
+    """The EntryScreen for the row's family — None on refusal (a group
+    rollup is a display row): the refusal surfaces as a toast before any
+    push. The family dispatch (edit vs confirm) is the screen's own
+    business."""
+    entry_id, entry_tuple = entry
+    t, checking, savings, kind = entry_tuple
+    if entry_id.startswith("g") and entry_id[1:].isdigit():
+      self.notify(
+        "groep-rij is alleen-lezen (leden via hun eigen rijen)",
+        title="Niet te openen",
+        timeout=4,
+        severity="warning",
+      )
+      return None
+    return EntryScreen(mode, t, checking, savings, kind, today=self._today or date.today())
 
   def action_open_entry(self) -> None:
-    """space/enter on a row: the entry dialog (Phase B replaces the
-    readonly detail; until then the detail dialog stays the open action's
-    placeholder)."""
+    """space/enter on a row: the entry form — preview with nothing
+    focused (space closes), first Tab starts the edit walk, a real
+    change dispatches the family save."""
     selected = self._selected_entry()
     if selected is None:
       return
-    entry_id, entry = selected
-    _, _, _, kind = entry
-    self.push_screen(DetailScreen(entry[:3], kind))
+    screen = self._entry_screen(selected, mode="edit")
+    if screen is None:
+      return
+    self.push_screen(screen, callback=self._on_entry_done)
 
   def action_confirm(self) -> None:
     """`c` on an open/pending row: zero-prompt confirm through the CLI
@@ -574,18 +513,25 @@ class LedgerTUI(App[None]):
     self._load_view(focus_id=landed or entry_id)
 
   def action_confirm_edit(self) -> None:
-    """`C` on a pending row: confirm-with-edits — the Phase B entry form
-    in confirm mode. Until then a pointer toast."""
+    """`C` on a pending row: the same entry form in confirm-mode (the
+    confirm-with-edits walk; the CLI's confirm cores deliver the
+    supersede-vs-exception verdict on save)."""
     selected = self._selected_entry()
     if selected is None:
       return
-    self.notify(
-      "Bevestigen met aanpassingen komt met de entry-modus (fase B) — "
-      "gebruik nu 'c' of shift+pijl voor de datum.",
-      title="Nog niet beschikbaar",
-      timeout=6,
-      severity="information",
-    )
+    screen = self._entry_screen(selected, mode="confirm")
+    if screen is None:
+      return
+    self.push_screen(screen, callback=self._on_entry_done)
+
+  def _on_entry_done(self, new_id: str | None) -> None:
+    """The entry form closed: a save (an id) → toast + rebuild with the
+    cursor re-landed; None (cancel / no-op preview) leaves everything
+    exactly as it was — no toast, no rebuild."""
+    if not new_id:
+      return
+    self.notify("Opgeslagen", title=f"{new_id}", timeout=4)
+    self._load_view(focus_id=new_id)
 
   def action_delete_entry(self) -> None:
     """backspace on a row: the delete modal (the explicit 'ja' gate,
@@ -627,14 +573,10 @@ class LedgerTUI(App[None]):
     except ActionError as error:
       self.notify(str(error), title="Datum niet verschoven", timeout=6, severity="warning")
       return
-    self.notify(
-      f"Datum → {moved.date}", title=f"{moved.id}", timeout=3
-    )
+    self.notify(f"Datum → {moved.date}", title=f"{moved.id}", timeout=3)
     self._load_view(focus_id=moved.id)
 
-  def on_data_table_row_selected(
-    self, event: DataTable.RowSelected
-  ) -> None:
+  def on_data_table_row_selected(self, event: DataTable.RowSelected) -> None:
     """Enter-presses that reach DataTable's own selection path (e.g.
     from the row cursor without the app binding running) fall through
     here — same open action as the explicit binding."""
@@ -642,9 +584,10 @@ class LedgerTUI(App[None]):
     entry = self._entries.get(row_key) if row_key else None
     if entry is None:
       return
-    _, _, _, kind = entry
-    self.push_screen(DetailScreen(entry[:3], kind))
-
+    screen = self._entry_screen((row_key, entry), mode="edit")
+    if screen is None:
+      return
+    self.push_screen(screen, callback=self._on_entry_done)
 
   def _add_entry(
     self,

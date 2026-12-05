@@ -19,13 +19,14 @@ from financials.journal import Journal
 from financials.ledger_view import build_view
 from financials.model import STATUS_EXPECTED, Transaction, save_expected
 from financials.recurrences import Recurrence, save_recurrences
-from financials.tui import KIND_COMMITTED, DetailScreen, LedgerTUI
+from financials.tui import KIND_COMMITTED, LedgerTUI
 from financials.tui.add import (
   _FIELD_ORDER,
   AddScreen,
   CategoryAutocomplete,
   _Field,
 )
+from financials.tui.entry import EntryScreen
 
 TEST_TODAY = date(2026, 9, 28)
 
@@ -65,9 +66,7 @@ def _categories(monkeypatch, tmp_path) -> None:
   """Pinned category list (config can be personal — never live)."""
   monkeypatch.setattr(
     "financials.config.get_config",
-    lambda: FinancialsConfig(
-      categories=["Inkomsten", "Uitgaven", "Overdracht"], data_dir=tmp_path
-    ),
+    lambda: FinancialsConfig(categories=["Inkomsten", "Uitgaven", "Overdracht"], data_dir=tmp_path),
   )
 
 
@@ -213,9 +212,7 @@ def test_add_dialog_layout_pairs_are_unshifted(tmp_path, monkeypatch):
       # Exactly 10 in-flow grid children (2 per field row) — no
       # autocomplete riding a row.
       children = screen.query("#add-grid > *")
-      assert len(children) == 10, (
-        f"grid children: {[w.id or type(w).__name__ for w in children]}"
-      )
+      assert len(children) == 10, f"grid children: {[w.id or type(w).__name__ for w in children]}"
       # The autocomplete exists, at screen level (not a grid child).
       assert screen.query_one("#add-category-ac") is not None
       assert not screen.query("#add-grid > #add-category-ac")
@@ -322,9 +319,7 @@ def test_add_category_dropdown_fuzzy_completes_and_advances(tmp_path, monkeypatc
       assert not isinstance(app.screen, AddScreen)
       from financials.journal import load_ledger
 
-      assert any(
-        t.description == "Kafe" for t in load_ledger(journal).transactions
-      )
+      assert any(t.description == "Kafe" for t in load_ledger(journal).transactions)
 
   asyncio.run(scenario())
 
@@ -438,10 +433,7 @@ def test_add_dialog_future_date_goes_to_expected(tmp_path, monkeypatch):
       # The journal is untouched (expected is a separate store).
       from financials.journal import load_ledger
 
-      assert all(
-        t.description != "Verjaardag"
-        for t in load_ledger(journal).transactions
-      )
+      assert all(t.description != "Verjaardag" for t in load_ledger(journal).transactions)
 
   asyncio.run(scenario())
 
@@ -589,10 +581,12 @@ def test_initial_position_anchored_on_projection(tmp_path, monkeypatch):
   asyncio.run(scenario())
 
 
-def test_enter_opens_detail_dialog(tmp_path, monkeypatch):
-  """Enter on an entry row opens the readonly DetailScreen with the
-  entry's data and its provenance; Esc closes it back to the table."""
+def test_enter_opens_entry_form(tmp_path, monkeypatch):
+  """Enter on an entry row opens the Phase B entry form (the editable
+  replacement of the readonly detail): prefilled with the row, nothing
+  focused; space closes the preview, Esc too."""
   journal = _isolated(monkeypatch, tmp_path)
+  _categories(monkeypatch, tmp_path)
   cmd_add("2026-09-27", "Boodschappen", "Uitgaven", -65.0, journal=journal)
 
   async def scenario() -> None:
@@ -604,12 +598,15 @@ def test_enter_opens_detail_dialog(tmp_path, monkeypatch):
       table.move_cursor(row=table.row_count - 1, scroll=False)
       await pilot.press("enter")
       await pilot.pause()
-      # The dialog is the active screen with the entry's details.
+      # The dialog is the active screen, prefilled with the row.
       dialog = app.screen
-      assert isinstance(dialog, DetailScreen)
-      assert dialog._entry[0].description == "Boodschappen"
+      assert isinstance(dialog, EntryScreen)
+      assert dialog._t.description == "Boodschappen"
       assert dialog._kind == KIND_COMMITTED
-      await pilot.press("escape")
+      assert dialog._fields["entry-date"].value == "2026-09-27"
+      # Nothing focused on open: space closes the preview directly.
+      assert app.focused is None
+      await pilot.press("space")
       await pilot.pause()
       assert app.screen is not dialog  # back on the ledger view
 
@@ -643,7 +640,7 @@ def test_enter_on_separator_is_a_noop(tmp_path, monkeypatch):
       table.move_cursor(row=sep_row, scroll=False)
       await pilot.press("enter")
       await pilot.pause()
-      assert not isinstance(app.screen, DetailScreen)
+      assert not isinstance(app.screen, EntryScreen)
 
   asyncio.run(scenario())
 
@@ -670,7 +667,7 @@ def _cursor_on(app, description: str) -> str:
 
 def test_shift_down_nudges_an_actual_row_one_day(tmp_path, monkeypatch):
   """Shift+↓ on a journaled actual: one UpdateMutation moves the date +
-1 day; the table rebuilds and the cursor re-lands on the same row."""
+  1 day; the table rebuilds and the cursor re-lands on the same row."""
   journal = _isolated(monkeypatch, tmp_path)
   _seed(journal)
 
@@ -685,8 +682,7 @@ def test_shift_down_nudges_an_actual_row_one_day(tmp_path, monkeypatch):
       from financials.journal import load_ledger
 
       ledger = load_ledger(journal)
-      dates = [e.date.isoformat() for e in ledger.transactions
-               if e.description == "Boodschappen"]
+      dates = [e.date.isoformat() for e in ledger.transactions if e.description == "Boodschappen"]
       assert dates == ["2026-09-28"]
       # The cursor re-landed on the moved row.
       assert app.query_one("#ledger-table").selected_id() == row_id
@@ -711,13 +707,10 @@ def test_shift_down_past_today_is_refused_with_a_toast(tmp_path, monkeypatch):
       await pilot.press("shift+down")
       await pilot.pause()
       ledger = load_ledger(journal)
-      dates = [e.date.isoformat() for e in ledger.transactions
-               if e.description == "Kafe"]
+      dates = [e.date.isoformat() for e in ledger.transactions if e.description == "Kafe"]
       assert dates == ["2026-09-28"]
       # The warning toast carries the refusal reason.
-      assert any(
-        "nooit in de toekomst" in str(m.message) for m in app._notifications
-      )
+      assert any("nooit in de toekomst" in str(m.message) for m in app._notifications)
 
   asyncio.run(scenario())
 
@@ -783,7 +776,7 @@ def test_c_confirms_a_landed_rule_instance_zero_prompt(tmp_path, monkeypatch):
       assert committed[0].postings.get("checking") == -15.0
       # No modal opened (zero-prompt): still the ledger view under any
       # toast — the screen count is unchanged after the rebuild.
-      assert not isinstance(app.screen, (DetailScreen, DeleteModal))
+      assert not isinstance(app.screen, (EntryScreen, DeleteModal))
 
   asyncio.run(scenario())
 
@@ -823,13 +816,9 @@ def test_c_on_future_rule_instance_is_refused(tmp_path, monkeypatch):
       ledger = load_ledger(journal)
       # Nothing landed: the rule's instance is virtual, no commit may
       # exist for it (the rule seeds no journal rows).
-      landed = [
-        e for e in ledger.transactions if e.description == "Abonnement"
-      ]
+      landed = [e for e in ledger.transactions if e.description == "Abonnement"]
       assert landed == []
-      assert any(
-        "nog toekomst" in str(m.message) for m in app._notifications
-      )
+      assert any("nog toekomst" in str(m.message) for m in app._notifications)
 
   asyncio.run(scenario())
 
@@ -897,9 +886,7 @@ def test_backspace_opens_the_delete_modal_and_ja_deletes(tmp_path, monkeypatch):
       from financials.journal import load_ledger
 
       ledger = load_ledger(journal)
-      assert not [
-        e for e in ledger.transactions if e.description == "Boodschappen"
-      ]
+      assert not [e for e in ledger.transactions if e.description == "Boodschappen"]
       table = app.query_one("#ledger-table")
       assert "Boodschappen" not in "".join(
         table.get_row_at(i)[1].plain for i in range(table.row_count)
@@ -926,9 +913,7 @@ def test_delete_modal_bare_enter_is_never_yes(tmp_path, monkeypatch):
       from financials.journal import load_ledger
 
       ledger = load_ledger(journal)
-      assert [
-        e for e in ledger.transactions if e.description == "Boodschappen"
-      ]
+      assert [e for e in ledger.transactions if e.description == "Boodschappen"]
       assert not isinstance(app.screen, DeleteModal)
 
   asyncio.run(scenario())
@@ -958,9 +943,7 @@ def test_backspace_on_rule_instance_suppresses_the_occurrence(tmp_path, monkeypa
       from financials.recurrences import instance_id as _iid
 
       table = app.query_one("#ledger-table")
-      table.move_cursor(
-        row=table.get_row_index(_iid(rule, TEST_TODAY)), scroll=False
-      )
+      table.move_cursor(row=table.get_row_index(_iid(rule, TEST_TODAY)), scroll=False)
       await pilot.press("backspace")
       await pilot.pause()
       from textual.widgets import Input
