@@ -600,7 +600,7 @@ def commit_instance(
   description: str,
   category: str,
   amount: float,
-) -> int:
+) -> tuple[int, str | None]:
   """The no-prompt commit core shared by `_confirm_instance` (the values
   come from the prefilled prompts) and `confirm.py` (the values come from
   the rule itself): one AddMutation — the journal records committed money;
@@ -608,7 +608,8 @@ def commit_instance(
   rule's period (drifted amount or out-of-window date), the occurrence is
   recorded as an exception so the unconfirmed instance doesn't linger in
   OPEN; a covering commit supersedes it automatically (nothing to
-  record)."""
+  record). Returns (rc, committed-entry-id) — rc 0 on success (the TUI
+  re-lands its cursor on the committed row); None id on failure."""
   from financials.commands import cmd_add
 
   iso = occurrence_date.isoformat()
@@ -622,7 +623,7 @@ def commit_instance(
   )
   if entry is None:
     console.print("[red]Niet bevestigd: de boeking kon niet worden toegepast.[/red]")
-    return 2
+    return 2, None
   # No ghost instance: a commit that covers the rule's period supersedes
   # it in the projection; a drifted commit (amount/date outside the
   # superseding window) is excepted so the instance leaves OPEN.
@@ -643,7 +644,7 @@ def commit_instance(
     f"{balances.get('checking', 0.0):,.2f}, spaar "
     f"{balances.get('savings', 0.0):,.2f}[/dim]"
   )
-  return 0
+  return 0, entry.id or None
 
 
 def _confirm_instance(rule_hit: Recurrence, occurrence_date: date) -> int:
@@ -696,7 +697,7 @@ def _confirm_instance(rule_hit: Recurrence, occurrence_date: date) -> int:
 
   return commit_instance(
     rule_hit, occurrence_date, confirmed_date, description.strip(), category, amount
-  )
+  )[0]
 
 
 def _occurrence_exception_loop(

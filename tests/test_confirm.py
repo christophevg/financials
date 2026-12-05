@@ -259,8 +259,8 @@ def test_commit_instance_drifted_records_exception(tmp_path, monkeypatch):
   from financials.recurrence_cli import commit_instance
 
   # drifted amount: outside the superseding tolerance -> exception
-  code = commit_instance(rule, occurrence, occurrence, "Huur", "Huis", -410.0)
-  assert code == 0
+  rc, committed_id = commit_instance(rule, occurrence, occurrence, "Huur", "Huis", -410.0)
+  assert rc == 0 and committed_id  # the commit succeeded; the drift only excepts
   assert occurrence.isoformat() in load_recurrences()[0].exceptions
 
 

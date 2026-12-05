@@ -111,7 +111,7 @@ def _confirm_instance(entry_id: str) -> int:
   if occurrence_date > recurrence_cli.TODAY():
     # future instance: interactive confirm — datum first, Enter keeps
     return recurrence_cli._confirm_instance(rule_hit, occurrence_date)
-  return recurrence_cli.commit_instance(
+  rc, _committed_id = recurrence_cli.commit_instance(
     rule_hit,
     occurrence_date,
     occurrence_date,
@@ -119,6 +119,7 @@ def _confirm_instance(entry_id: str) -> int:
     rule_hit.category,
     rule_hit.amount,
   )
+  return rc
 
 
 def _confirm_group(entry_id: str) -> int:
@@ -197,7 +198,7 @@ def _confirm_group(entry_id: str) -> int:
         rule_hit.description,
         rule_hit.category,
         rule_hit.amount,
-      )
+      )  # (rc, id) — the group path only counts successes below
   console.print(f"[green]Groep {group.id} bevestigd (voor zover geland).[/green]")
   return 0
 
