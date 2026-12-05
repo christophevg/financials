@@ -351,8 +351,10 @@ class AddScreen(ModalScreen[str | None]):
       from financials.expected import add_expected
 
       rc = add_expected(
-        iso_date=iso_date, description=description,
-        category=category, amount=amount,
+        iso_date=iso_date,
+        description=description,
+        category=category,
+        amount=amount,
       )
       if rc != 0:
         self._error("expected-register weigerde de rij")
@@ -386,8 +388,10 @@ class AddScreen(ModalScreen[str | None]):
     from financials.commands import cmd_add
 
     _mutation, entry = cmd_add(
-      iso_date=iso_date, description=description,
-      category=category, amount=amount,
+      iso_date=iso_date,
+      description=description,
+      category=category,
+      amount=amount,
     )
     self.dismiss(entry.id if entry else None)
 

@@ -104,9 +104,7 @@ def _rollup_of_group(group) -> Transaction:
   from financials.groups import group_rollup, resolve_member
 
   members = [
-    resolved
-    for member_id in group.members
-    if (resolved := resolve_member(member_id)) is not None
+    resolved for member_id in group.members if (resolved := resolve_member(member_id)) is not None
   ]
   return group_rollup(group, members)
 
@@ -190,12 +188,7 @@ def _confirm_group_members(group_id: str, today: date) -> str:
   confirmed = 0
   for member_id in group.members:
     t = resolve_member(member_id)
-    if (
-      t is None
-      or t.date > today.isoformat()
-      or t.status == STATUS_ACTUAL
-      or t.amount_eur is None
-    ):
+    if t is None or t.date > today.isoformat() or t.status == STATUS_ACTUAL or t.amount_eur is None:
       continue  # future / dangling / already-actual / amount-less skip
     if member_id.startswith("r:"):
       hit = _find_instance(member_id)
@@ -215,9 +208,7 @@ def _confirm_group_members(group_id: str, today: date) -> str:
           groups = load_groups()
           target_now = find_group(groups, group_id)
           if target_now is not None and member_id in target_now.members:
-            target_now.members = [
-              committed_id if m == member_id else m for m in target_now.members
-            ]
+            target_now.members = [committed_id if m == member_id else m for m in target_now.members]
             save_groups(groups)
           confirmed += 1
       continue
@@ -230,14 +221,10 @@ def _confirm_group_members(group_id: str, today: date) -> str:
     groups = load_groups()
     target = find_group(groups, group_id)
     if target is not None and member_id in target.members:
-      target.members = [
-        entry.id or member_id if m == member_id else m for m in target.members
-      ]
+      target.members = [entry.id or member_id if m == member_id else m for m in target.members]
       save_groups(groups)
   if not confirmed:
-    raise ActionError(
-      f"{group_id}: niets om te bevestigen (alles toekomst of al actual)."
-    )
+    raise ActionError(f"{group_id}: niets om te bevestigen (alles toekomst of al actual).")
   return group_id
 
 
@@ -272,9 +259,7 @@ def delete_row(entry_id: str) -> str:
     rules = load_recurrences()
     for rule in rules:
       if rule.description == _rule_hit.description and rule.category == _rule_hit.category:
-        rule.exceptions = sorted(
-          set(rule.exceptions) | {occurrence_date.isoformat()}
-        )
+        rule.exceptions = sorted(set(rule.exceptions) | {occurrence_date.isoformat()})
     save_recurrences(rules)
     return entry_id
   if family == "group":

@@ -43,9 +43,7 @@ def ledger(tmp_path, monkeypatch):
 
 def test_categories_are_from_the_approved_set(ledger):
   folded, _journal = ledger
-  unexpected = {t.category for t in folded.transactions} - set(
-    approved_categories()
-  )
+  unexpected = {t.category for t in folded.transactions} - set(approved_categories())
   assert unexpected == set(), f"categories outside the approved set: {unexpected}"
 
 
@@ -91,8 +89,7 @@ def test_checking_chain_is_contiguous(ledger):
     if prev is not None and t.balances.get("checking") is not None:
       expected = round(prev + t.postings.get("checking", 0.0), 2)
       assert abs(t.balances["checking"] - expected) < 0.005, (
-        f"chain break at {t.id} ({t.date}): "
-        f"{t.balances['checking']} != {expected}"
+        f"chain break at {t.id} ({t.date}): {t.balances['checking']} != {expected}"
       )
     prev = t.balances.get("checking")
 

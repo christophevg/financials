@@ -393,15 +393,11 @@ def test_fold_checkpoint_agreement_full_spectrum(tmp_path):
   assert ledger.find(tip)[0] is None
   # The victim is gone; the other entries survive (the confirm landed
   # its own row — a confirm IS entry-creating; its id is its own hash).
-  landed = [
-    t for t in ledger.transactions if t.id not in (t1.id, t2.id)
-  ]
+  landed = [t for t in ledger.transactions if t.id not in (t1.id, t2.id)]
   assert len(landed) == 1  # the confirm's landed actual
   # Date-ordered: t1 (01-01), the landed confirm (01-04), t2 (01-05 —
   # cmd_update moved it).
-  assert [t.id for t in ledger.transactions] == [
-    t1.id, landed[0].id, t2.id
-  ]
+  assert [t.id for t in ledger.transactions] == [t1.id, landed[0].id, t2.id]
   # Balances are intact on the LAST ENTRY (not on the tip — the tip
   # is a journal row, entries are what carry balances). Only checking
   # is touched here, so savings legitimately never enters the dict
@@ -418,9 +414,7 @@ def test_fold_checkpoint_agreement_full_spectrum(tmp_path):
   persisted = json.loads((tmp_path / "ledger.json").read_text())
   assert persisted["tip"] == tip
   assert len(persisted["entries"]) == len(ledger.transactions)
-  for persisted_row, folded_row in zip(
-    persisted["entries"], ledger.transactions, strict=True
-  ):
+  for persisted_row, folded_row in zip(persisted["entries"], ledger.transactions, strict=True):
     assert persisted_row["id"] == folded_row.id
     assert persisted_row["balances"] == folded_row.balances
 

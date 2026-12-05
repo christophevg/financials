@@ -744,6 +744,7 @@ def _occurrence_exception_loop(
     start=new_start,
   )
 
+
 def edit_occurrence(entry_id: str) -> int:
   """Edit a projected rule instance by its r:-hash id. A LANDED instance
   (date <= today) offers: (1) edit the RULE or (2) confirm THIS instance

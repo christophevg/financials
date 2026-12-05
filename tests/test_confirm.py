@@ -36,9 +36,7 @@ def _isolate(tmp_path, monkeypatch):
   rec_path = tmp_path / "recurrences.json"
   save_recurrences([], path=rec_path)
   monkeypatch.setattr("financials.recurrences.recurrences_file", lambda: rec_path)
-  monkeypatch.setattr(
-    "financials.recurrence_cli.ask_category", lambda current="": "Huis"
-  )
+  monkeypatch.setattr("financials.recurrence_cli.ask_category", lambda current="": "Huis")
   return tmp_path / "journal.jsonl"
 
 
@@ -230,9 +228,7 @@ def test_confirm_rule_instance_future_shifts_date(tmp_path, monkeypatch):
   assert load_recurrences()[0].exceptions == []
 
 
-def test_confirm_rule_instance_future_keeps_future_date_refused(
-  tmp_path, monkeypatch, capsys
-):
+def test_confirm_rule_instance_future_keeps_future_date_refused(tmp_path, monkeypatch, capsys):
   """The future-date gate: keeping the still-future default (or typing a
   future date) is refused — an actual never lies ahead of today."""
   journal_path = _isolate(tmp_path, monkeypatch)

@@ -287,9 +287,7 @@ def add_member(group_id: str, *member_ids: str) -> int:
   group = next(g for g in groups if g.id == group.id)
   unknown = [m for m in member_ids if resolve_member(m) is None]
   if unknown:
-    console.print(
-      "[red]Onbekende id's (niets toegevoegd): " + ", ".join(unknown) + "[/red]"
-    )
+    console.print("[red]Onbekende id's (niets toegevoegd): " + ", ".join(unknown) + "[/red]")
     return 2
   fresh = [m for m in member_ids if m not in group.members]
   if not fresh:

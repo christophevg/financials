@@ -376,6 +376,7 @@ class ViewRows:
   emits them; `rollups` are (rollup_row, member_rows) as
   `_committed_rollups` emits them. Renderers derive section breaks from
   the empty-list checks, never from label rows."""
+
   history: list[Transaction]  # committed, OLDER than the actuals window (ascending)
   actuals: list[Transaction]
   rollups: list[tuple]
