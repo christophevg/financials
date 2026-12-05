@@ -45,7 +45,9 @@ def _pin_expected_today(monkeypatch) -> None:
 
 
 def _isolated(monkeypatch, tmp_path) -> Journal:
-  """Point every store the TUI flow reads at tmp_path."""
+  """Point every store the TUI flow reads at tmp_path, and pin the
+  recurrence flows' TODAY: rule-instance resolution (_find_instance) and
+  commit use their own clock, not the view's `today` argument."""
   from financials import ledger_view as lv
 
   journal = Journal(tmp_path / "journal.jsonl")
@@ -55,6 +57,7 @@ def _isolated(monkeypatch, tmp_path) -> Journal:
   )
   monkeypatch.setattr("financials.model.expected_file", lambda: tmp_path / "expected.json")
   monkeypatch.setattr("financials.model.groups_file", lambda: tmp_path / "groups.json")
+  monkeypatch.setattr("financials.recurrence_cli.TODAY", lambda: TEST_TODAY)
   return journal
 
 
@@ -641,5 +644,333 @@ def test_enter_on_separator_is_a_noop(tmp_path, monkeypatch):
       await pilot.press("enter")
       await pilot.pause()
       assert not isinstance(app.screen, DetailScreen)
+
+  asyncio.run(scenario())
+
+
+# --- Phase A: quick actions (nudge, confirm, delete) ---------------------------
+
+from financials.tui import DeleteModal  # noqa: E402
+
+
+def _cursor_on(app, description: str) -> str:
+  """Move the row cursor onto the row whose merged column starts with the
+  description (line 2 of the row = description/category); returns the
+  row's id. get_row takes a row KEY (not an index) — get_row_at(i)."""
+  table = app.query_one("#ledger-table")
+  for index, entry_id in enumerate(table.row_ids):
+    if entry_id is None:
+      continue
+    text = table.get_row_at(index)[1].plain
+    if text.splitlines()[-1].startswith(description):
+      table.move_cursor(row=index, scroll=False)
+      return entry_id
+  raise AssertionError(f"rij niet gevonden: {description}")
+
+
+def test_shift_down_nudges_an_actual_row_one_day(tmp_path, monkeypatch):
+  """Shift+↓ on a journaled actual: one UpdateMutation moves the date +
+1 day; the table rebuilds and the cursor re-lands on the same row."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _seed(journal)
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.pause()
+      row_id = _cursor_on(app, "Boodschappen")
+      await pilot.press("shift+down")
+      await pilot.pause()
+      # The store shifted (find by description — hash ids stay stable).
+      from financials.journal import load_ledger
+
+      ledger = load_ledger(journal)
+      dates = [e.date.isoformat() for e in ledger.transactions
+               if e.description == "Boodschappen"]
+      assert dates == ["2026-09-28"]
+      # The cursor re-landed on the moved row.
+      assert app.query_one("#ledger-table").selected_id() == row_id
+
+  asyncio.run(scenario())
+
+
+def test_shift_down_past_today_is_refused_with_a_toast(tmp_path, monkeypatch):
+  """An actual never moves into the future: a row already ON today gets
+  +1 refused — the nudge is refused, the store untouched, cursor stays."""
+  from financials.journal import load_ledger
+
+  journal = _isolated(monkeypatch, tmp_path)
+  _seed(journal)  # latest actual = 2026-09-27, today = 2026-09-28
+  cmd_add("2026-09-28", "Kafe", "Uitgaven", -4.0, journal=journal)
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.pause()
+      _cursor_on(app, "Kafe")  # already ON today: +1 would be future
+      await pilot.press("shift+down")
+      await pilot.pause()
+      ledger = load_ledger(journal)
+      dates = [e.date.isoformat() for e in ledger.transactions
+               if e.description == "Kafe"]
+      assert dates == ["2026-09-28"]
+      # The warning toast carries the refusal reason.
+      assert any(
+        "nooit in de toekomst" in str(m.message) for m in app._notifications
+      )
+
+  asyncio.run(scenario())
+
+
+def test_shift_nudge_refused_on_expected_and_rule_rows(tmp_path, monkeypatch):
+  """Expected rows and projected rule instances don't nudge (the
+  entry-modus / the rule owns their dates)."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _seed(journal)
+  rule = Recurrence(
+    description="Abonnement",
+    category="Uitgaven",
+    amount=-15.0,
+    frequency="monthly",
+    day=28,
+    start="2026-01-01",
+  )
+  save_recurrences([rule])
+  # landed instance (TEST_TODAY, day=28) → OPEN section
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.pause()
+      _cursor_on(app, "Abonnement")
+      await pilot.press("shift+down")
+      await pilot.pause()
+      # The rule store is untouched (no exception recorded).
+      from financials.recurrences import load_recurrences
+
+      assert load_recurrences()[0].exceptions == []
+
+  asyncio.run(scenario())
+
+
+def test_c_confirms_a_landed_rule_instance_zero_prompt(tmp_path, monkeypatch):
+  """`c` on a landed rule instance commits it with the rule's values
+  (commit_instance): the journal gains the actual, no dialog opened."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _seed(journal)
+  rule = Recurrence(
+    description="Abonnement",
+    category="Uitgaven",
+    amount=-15.0,
+    frequency="monthly",
+    day=28,
+    start="2026-01-01",
+  )
+  save_recurrences([rule])
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.pause()
+      _cursor_on(app, "Abonnement")
+      await pilot.press("c")
+      await pilot.pause()
+      from financials.journal import load_ledger
+
+      ledger = load_ledger(journal)
+      committed = [e for e in ledger.transactions if e.description == "Abonnement"]
+      assert len(committed) == 1
+      assert committed[0].postings.get("checking") == -15.0
+      # No modal opened (zero-prompt): still the ledger view under any
+      # toast — the screen count is unchanged after the rebuild.
+      assert not isinstance(app.screen, (DetailScreen, DeleteModal))
+
+  asyncio.run(scenario())
+
+
+def test_c_on_future_rule_instance_is_refused(tmp_path, monkeypatch):
+  """A future instance is not confirmable zero-prompt: the refusal toast
+  names the reason and nothing is journaled."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _seed(journal)
+  rule = Recurrence(
+    description="Abonnement",
+    category="Uitgaven",
+    amount=-15.0,
+    frequency="monthly",
+    day=1,
+    start="2026-01-01",
+  )
+  save_recurrences([rule])  # next instance 2026-10-01 → PROJECTIE
+  from datetime import date as _date
+
+  from financials.recurrences import instance_id as _iid
+
+  projected_id = _iid(rule, _date(2026, 10, 1))
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.pause()
+      # Cursor onto the PROJECTED Oct-1 instance by its row id (the landed
+      # Sep-1 instance shares the description — id is unambiguous).
+      table = app.query_one("#ledger-table")
+      table.move_cursor(row=table.get_row_index(projected_id), scroll=False)
+      await pilot.press("c")
+      await pilot.pause()
+      from financials.journal import load_ledger
+
+      ledger = load_ledger(journal)
+      # Nothing landed: the rule's instance is virtual, no commit may
+      # exist for it (the rule seeds no journal rows).
+      landed = [
+        e for e in ledger.transactions if e.description == "Abonnement"
+      ]
+      assert landed == []
+      assert any(
+        "nog toekomst" in str(m.message) for m in app._notifications
+      )
+
+  asyncio.run(scenario())
+
+
+def test_c_confirms_a_landed_expected_row(tmp_path, monkeypatch):
+  """`c` on a landed e####: the actual lands, the e-row retires (the
+  id re-points), cursor on the committed row."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _seed(journal)
+  save_expected(
+    [
+      Transaction(
+        id="e9001",
+        date="2026-09-28",
+        description="Cadeau",
+        category="Uitgaven",
+        amount_eur=-25.0,
+        status=STATUS_EXPECTED,
+      )
+    ]
+  )
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.pause()
+      _cursor_on(app, "Cadeau")
+      await pilot.press("c")
+      await pilot.pause()
+      from financials.model import load_expected
+
+      assert load_expected() == []  # retired
+      from financials.journal import load_ledger
+
+      ledger = load_ledger(journal)
+      landed = [e for e in ledger.transactions if e.description == "Cadeau"]
+      assert len(landed) == 1
+      # The cursor re-landed on the committed row (new hash id ≠ e9001).
+      landed_id = landed[0].id
+      assert app.query_one("#ledger-table").selected_id() == landed_id
+
+  asyncio.run(scenario())
+
+
+def test_backspace_opens_the_delete_modal_and_ja_deletes(tmp_path, monkeypatch):
+  """backspace on an actual row opens the modal; typing 'ja' + Enter
+  journals the delete; the row disappears from the table."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _seed(journal)
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.pause()
+      _cursor_on(app, "Boodschappen")
+      await pilot.press("backspace")
+      await pilot.pause()
+      assert isinstance(app.screen, DeleteModal)
+      from textual.widgets import Input
+
+      modal = app.screen
+      modal.query_one("#delete-confirm", Input).value = "ja"
+      await pilot.press("enter")
+      await pilot.pause()
+      from financials.journal import load_ledger
+
+      ledger = load_ledger(journal)
+      assert not [
+        e for e in ledger.transactions if e.description == "Boodschappen"
+      ]
+      table = app.query_one("#ledger-table")
+      assert "Boodschappen" not in "".join(
+        table.get_row_at(i)[1].plain for i in range(table.row_count)
+      )
+
+  asyncio.run(scenario())
+
+
+def test_delete_modal_bare_enter_is_never_yes(tmp_path, monkeypatch):
+  """The CLI's gate: an empty confirm input + Enter = cancel, nothing
+  removed, modal closed."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _seed(journal)
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.pause()
+      _cursor_on(app, "Boodschappen")
+      await pilot.press("backspace")
+      await pilot.pause()
+      await pilot.press("enter")  # empty input → not 'ja'
+      await pilot.pause()
+      from financials.journal import load_ledger
+
+      ledger = load_ledger(journal)
+      assert [
+        e for e in ledger.transactions if e.description == "Boodschappen"
+      ]
+      assert not isinstance(app.screen, DeleteModal)
+
+  asyncio.run(scenario())
+
+
+def test_backspace_on_rule_instance_suppresses_the_occurrence(tmp_path, monkeypatch):
+  """backspace on a projected r: row: after 'ja' the instance's date
+  joins the rule's exceptions (the rule keeps running)."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _seed(journal)
+  rule = Recurrence(
+    description="Abonnement",
+    category="Uitgaven",
+    amount=-15.0,
+    frequency="monthly",
+    day=28,
+    start="2026-01-01",
+  )
+  save_recurrences([rule])
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.pause()
+      # Cursor onto the LANDED Sep-28 instance by id (the projected
+      # Oct-28 row shares the description — the id is unambiguous).
+      from financials.recurrences import instance_id as _iid
+
+      table = app.query_one("#ledger-table")
+      table.move_cursor(
+        row=table.get_row_index(_iid(rule, TEST_TODAY)), scroll=False
+      )
+      await pilot.press("backspace")
+      await pilot.pause()
+      from textual.widgets import Input
+
+      modal = app.screen
+      modal.query_one("#delete-confirm", Input).value = "ja"
+      await pilot.press("enter")
+      await pilot.pause()
+      from financials.recurrences import load_recurrences
+
+      assert load_recurrences()[0].exceptions == [TEST_TODAY.isoformat()]
 
   asyncio.run(scenario())

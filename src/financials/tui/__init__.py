@@ -46,11 +46,12 @@ from textual.binding import Binding
 from textual.containers import Container, Grid
 from textual.geometry import Size
 from textual.screen import ModalScreen
-from textual.widgets import DataTable, Static
+from textual.widgets import DataTable, Input, Static
 from textual.widgets._data_table import RowDoesNotExist
 
 from financials.ledger_view import ViewRows, _fmt, build_view
 from financials.model import Transaction
+from financials.tui.actions import ActionError, confirm_row, delete_row, nudge_row
 from financials.tui.add import AddScreen
 
 _DASH = "—"
@@ -179,6 +180,8 @@ class DetailScreen(ModalScreen[None]):
   BINDINGS = [
     Binding("escape", "dismiss_screen", "Terug", show=False),
     Binding("q", "dismiss_screen", "Terug", show=False),
+    # space toggles: open → look → close (the finger is already on space).
+    Binding("space", "dismiss_screen", "Terug", show=False),
   ]
 
   DEFAULT_CSS = """
@@ -247,6 +250,65 @@ class DetailScreen(ModalScreen[None]):
     self.dismiss(None)
 
 
+class DeleteModal(ModalScreen[tuple[str | None, str | None]]):
+  """The delete confirmation: the row's full line + the CLI's explicit
+  'ja' gate (bare Enter is never yes; the input stays empty by default).
+  Dismisses ("delete", entry_id) on ja, (None, None) otherwise."""
+
+  BINDINGS = [
+    Binding("escape", "dismiss_screen", "Annuleren", show=False),
+  ]
+
+  DEFAULT_CSS = """
+  DeleteModal {
+    align: center middle;
+  }
+  #delete-dialog {
+    width: 64;
+    height: auto;
+    border: round $error;
+    background: white;
+    padding: 1 2;
+  }
+  #delete-title {
+    text-style: bold;
+    color: $error;
+    margin-bottom: 1;
+  }
+  #delete-row {
+    margin-bottom: 1;
+  }
+  #delete-confirm {
+    display: none;
+  }
+  """
+
+  def __init__(self, entry_id: str, row_line: str) -> None:
+    super().__init__()
+    self._entry_id = entry_id
+    self._row_line = row_line
+
+  def compose(self) -> ComposeResult:
+    with Container(id="delete-dialog"):
+      yield Static("Verwijderen", id="delete-title")
+      yield Static(escape(self._row_line), id="delete-row")
+      yield Input(placeholder="typ 'ja' om te bevestigen (Enter)", id="delete-confirm")
+      yield Static("esc: annuleren", id="delete-hint")
+
+  def on_mount(self) -> None:
+    self.query_one("#delete-confirm", Input).focus()
+
+  def on_input_submitted(self, event: Input.Submitted) -> None:
+    answer = event.value.strip().lower()
+    if answer in {"ja", "j", "yes", "y"}:
+      self.dismiss(("delete", self._entry_id))
+    else:
+      self.dismiss((None, None))
+
+  def action_dismiss_screen(self) -> None:
+    self.dismiss((None, None))
+
+
 class LedgerTUI(App[None]):
   """The scrollable ledger (step 1): pinned header, scrollable rows
   filling the terminal height, pinned footer. The table holds the full
@@ -273,6 +335,15 @@ class LedgerTUI(App[None]):
 
   BINDINGS = [
     Binding("a", "add", "Toevoegen"),
+    Binding("space", "open_entry", "Openen", show=False),
+    Binding("enter", "open_entry", "Openen", show=False),
+    Binding("c", "confirm", "Bevestigen"),
+    Binding("C", "confirm_edit", "Bevestigen+", show=False),
+    Binding("backspace", "delete_entry", "Verwijderen", show=False),
+    Binding("shift+up", "nudge_date(-1)", "Datum −1", show=False),
+    Binding("shift+down", "nudge_date(1)", "Datum +1", show=False),
+    Binding("shift+pageup", "nudge_date(-7)", "Datum −7", show=False),
+    Binding("shift+pagedown", "nudge_date(7)", "Datum +7", show=False),
     Binding("q", "quit", "Afsluiten"),
     Binding("escape", "quit", "Afsluiten", show=False),
   ]
@@ -370,7 +441,8 @@ class LedgerTUI(App[None]):
 
     hint = (
       "↑/↓ of j/k: regel · PgUp/PgDn: pagina · Home/End: begin/eind · "
-      "a: nieuw · enter: detail · q: afsluiten"
+      "space/enter: openen · shift+↑/↓: datum ±1 · a: nieuw · c: bevestig · "
+      "bakspatie: verwijder · q: afsluiten"
     )
     lines = [f"[dim]{escape(line)}[/dim]" for line in view.footer]
     lines.append(f"[dim]{hint}[/dim]")
@@ -455,17 +527,124 @@ class LedgerTUI(App[None]):
     self.notify(f"Opgeslagen als {new_id}", title="Toegevoegd", timeout=4)
     self._load_view(focus_id=new_id)
 
+  def _selected_entry(self) -> tuple[str, tuple] | None:
+    """The row under the cursor as (id, entry-tuple), None on separators
+    or an empty table."""
+    entry_id = self.query_one("#ledger-table", LedgerTable).selected_id()
+    if not entry_id:
+      return None
+    entry = self._entries.get(entry_id)
+    if entry is None:
+      return None
+    return entry_id, entry
+
+  def _row_line(self, entry: tuple) -> str:
+    """The row as one plain line (the delete modal's confirmation text —
+    the CLI's _print_row shape)."""
+    t = entry[0]
+    amount = f"{t.amount_eur:+,.2f}" if t.amount_eur is not None else "—"
+    return f"{t.id}  {t.date}  {t.description}  [{t.category}]  {amount}"
+
+  # --- the row actions (Phase A) ---------------------------------------------
+
+  def action_open_entry(self) -> None:
+    """space/enter on a row: the entry dialog (Phase B replaces the
+    readonly detail; until then the detail dialog stays the open action's
+    placeholder)."""
+    selected = self._selected_entry()
+    if selected is None:
+      return
+    entry_id, entry = selected
+    _, _, _, kind = entry
+    self.push_screen(DetailScreen(entry[:3], kind))
+
+  def action_confirm(self) -> None:
+    """`c` on an open/pending row: zero-prompt confirm through the CLI
+    cores; a toast confirms and the table rebuilds (cursor re-lands)."""
+    selected = self._selected_entry()
+    if selected is None:
+      return
+    entry_id, _ = selected
+    try:
+      landed = confirm_row(entry_id, self._today or date.today())
+    except ActionError as error:
+      self.notify(str(error), title="Niet bevestigd", timeout=6, severity="warning")
+      return
+    self.notify("Bevestigd", title=f"{entry_id}", timeout=4)
+    self._load_view(focus_id=landed or entry_id)
+
+  def action_confirm_edit(self) -> None:
+    """`C` on a pending row: confirm-with-edits — the Phase B entry form
+    in confirm mode. Until then a pointer toast."""
+    selected = self._selected_entry()
+    if selected is None:
+      return
+    self.notify(
+      "Bevestigen met aanpassingen komt met de entry-modus (fase B) — "
+      "gebruik nu 'c' of shift+pijl voor de datum.",
+      title="Nog niet beschikbaar",
+      timeout=6,
+      severity="information",
+    )
+
+  def action_delete_entry(self) -> None:
+    """backspace on a row: the delete modal (the explicit 'ja' gate,
+    CLI parity); on confirmation the action core runs and the table
+    rebuilds."""
+    selected = self._selected_entry()
+    if selected is None:
+      return
+    entry_id, entry = selected
+    self.push_screen(
+      DeleteModal(entry_id, self._row_line(entry)),
+      callback=self._on_delete_done,
+    )
+
+  def _on_delete_done(self, result) -> None:
+    """The modal answered ('delete', id) on ja; nothing happens on a
+    decline (None, None) — no rebuild, cursor untouched."""
+    if not result or result[0] != "delete":
+      return
+    entry_id = result[1]
+    try:
+      deleted = delete_row(entry_id)
+    except ActionError as error:
+      self.notify(str(error), title="Niet verwijderd", timeout=6, severity="warning")
+      return
+    self.notify("Verwijderd", title=f"{deleted}", timeout=4)
+    self._load_view()
+
+  def action_nudge_date(self, delta_days: int) -> None:
+    """shift+↑/↓ (±1) / shift+PgUp/PgDn (±7) on an actual row: the date
+    moves one UpdateMutation at a time; the toast shows the new date and
+    the cursor re-lands on the same row."""
+    selected = self._selected_entry()
+    if selected is None:
+      return
+    entry_id, _ = selected
+    try:
+      moved = nudge_row(entry_id, delta_days, self._today or date.today())
+    except ActionError as error:
+      self.notify(str(error), title="Datum niet verschoven", timeout=6, severity="warning")
+      return
+    self.notify(
+      f"Datum → {moved.date}", title=f"{moved.id}", timeout=3
+    )
+    self._load_view(focus_id=moved.id)
+
   def on_data_table_row_selected(
     self, event: DataTable.RowSelected
   ) -> None:
-    """Enter on a row: open the readonly detail dialog for the entry
-    (no-op on section separators, whose ids aren't in _entries)."""
+    """Enter-presses that reach DataTable's own selection path (e.g.
+    from the row cursor without the app binding running) fall through
+    here — same open action as the explicit binding."""
     row_key = event.row_key.value
     entry = self._entries.get(row_key) if row_key else None
     if entry is None:
       return
     _, _, _, kind = entry
     self.push_screen(DetailScreen(entry[:3], kind))
+
 
   def _add_entry(
     self,
