@@ -71,7 +71,7 @@ from textual.timer import Timer
 from textual.widgets import DataTable, Input, Static
 from textual.widgets._data_table import RowDoesNotExist
 
-from financials.ledger_view import ViewRows, _fmt, build_view
+from financials.ledger_view import ViewRows, _fmt, build_view, parse_group_filter
 from financials.model import Transaction
 from financials.recurrences import load_recurrences
 from financials.tui.actions import ActionError, confirm_row, delete_row, nudge_row
@@ -369,7 +369,9 @@ class LedgerTUI(App[None]):
     the affected row). The expensive engine work (journal boot with its
     per-row hash verify, the projection walk) runs here; the `/`
     filter deliberately does NOT come through this path per keystroke —
-    see _refilter."""
+    see _refilter (except when the needle is a g:/group token — then
+    the whole composition is rebuilt, because the group views are
+    different compositions, not a needle over the current one)."""
     today = self._today or date.today()
     self._window_start = (today - timedelta(days=self._days_back)).isoformat()
     self._view = build_view(
@@ -396,10 +398,16 @@ class LedgerTUI(App[None]):
     keystrokes is invisible. Balances/positions never move here —
     build_view's own view-aid contract, carried over. focus_id passes
     a cursor re-landing (the keystroke path: the row under the cursor
-    when the filter changed)."""
-    base = self._view
-    assert base is not None  # on_mount always built it first
+    when the filter changed).
+
+    Group views (`g:`): EVERY g: keystroke takes the full recompose
+    path (build_view re-resolves the group store — a tiny JSON) — the
+    fast path is only for plain needles."""
     needle = self._filter.strip().lower()
+    if self._view is None or parse_group_filter(needle) is not None:
+      self._load_view(focus_id=focus_id)
+      return
+    base = self._view
 
     def matches(t: Transaction) -> bool:
       if not needle:
@@ -414,6 +422,7 @@ class LedgerTUI(App[None]):
     future = [(t, c, s) for t, c, s in base.future if matches(t)]
     history = [row for row in base.history if matches(row)]
     actuals = [row for row in base.actuals if matches(row)]
+    members = [row for row in base.group_members if matches(row)]
     filtered = ViewRows(
       history=history,
       actuals=actuals,
@@ -421,10 +430,12 @@ class LedgerTUI(App[None]):
       open=open_rows,
       future=future,
       footer=base.footer,
-      needle=needle,
+      needle=base.needle,  # the g: needle travels verbatim (token carries routing)
       today=base.today,
       days=base.days,
       project=base.project,
+      rollup_note=base.rollup_note,
+      group_members=members,
     )
     self._fill_table(filtered, focus_id=focus_id)
 
@@ -433,9 +444,7 @@ class LedgerTUI(App[None]):
     timer's callback carries the cursor re-landing through)."""
     if self._filter_timer is not None:
       self._filter_timer.stop()
-    self._filter_timer = self.set_timer(
-      _FILTER_DEBOUNCE_SECONDS, lambda: self._refilter(focus_id)
-    )
+    self._filter_timer = self.set_timer(_FILTER_DEBOUNCE_SECONDS, lambda: self._refilter(focus_id))
 
   def _fill_table(self, view: ViewRows, focus_id: str | None = None) -> None:
     """Render the composed view into the table and the pinned strips.
@@ -467,6 +476,18 @@ class LedgerTUI(App[None]):
     # Rollup rows are already seated inside view.actuals (in-window) or
     # view.history (pre-window, placed by build_view) — the TUI places
     # nothing itself anymore.
+    if view.group_members:
+      # Group-member view: committed members render first (the ledger's
+      # rows, real balances), then OPEN and PROJECTIE carry the
+      # uncommitted ones — the bands ARE the family dispatch.
+      self._add_section(table, "GEBOEKT", "sep-members")
+      for t in view.group_members:
+        self._add_entry(
+          table,
+          (t, t.balance_checking, t.balance_savings),
+          style="",
+          kind=KIND_COMMITTED,
+        )
     if view.open:
       self._add_section(table, "OPEN", "sep-open")
       for row in view.open:
@@ -477,7 +498,12 @@ class LedgerTUI(App[None]):
         self._add_entry(table, row, style="dim", kind=KIND_PROJECTED)
 
     count = len(table.row_ids)
-    if count:
+    if view.rollup_note:
+      # Group-member view: the header strip IS the rollup (label, count,
+      # total) — the members are the rows above; a miss carries its
+      # reason in view.footer (rendered below).
+      header = f"[bold]{escape(view.rollup_note)}[/bold]"
+    elif count:
       header = f"[bold]Kasboek[/bold] [dim]— journaal-geboekt · {count} rijen[/dim]"
     else:
       header = "[bold]Kasboek[/bold] [dim]— geen rijen in deze vensters.[/dim]"
@@ -499,6 +525,16 @@ class LedgerTUI(App[None]):
       # Post-save landing: the cursor onto the new row (the viewport
       # follows; scroll math stays row-based here).
       table.call_after_refresh(self._focus_row, table, table.row_ids.index(focus_id))
+    elif any(rid and self._is_group_row(rid) for rid in table.row_ids):
+      # A group view (member view or the selection list): the group rows
+      # are the drill-in targets — land the cursor on the FIRST one.
+      first = next(i for i, rid in enumerate(table.row_ids) if rid and self._is_group_row(rid))
+      table.call_after_refresh(self._focus_row, table, first)
+    elif view.rollup_note:
+      # Group-member view: land at the TOP (the members start right
+      # under the rollup strip; a projection anchor would scroll them
+      # all the way out).
+      table.call_after_refresh(self._position_at, table, 0)
     else:
       # Initial position: the PROJECTIE row at the bottom of the
       # viewport with the 10 lines above it starting at the top
@@ -632,12 +668,31 @@ class LedgerTUI(App[None]):
     held composition (debounced — see _refilter/_refilter_soon), with
     the cursor re-landed on the previously selected row when it
     survives. The guard keeps dialog inputs (add/entry/delete have
-    their own Changed handlers) out of the app's rebuild path."""
+    their own Changed handlers) out of the app's rebuild path.
+
+    g: routing: EVERY g: keystroke takes the debounced full recompose
+    (build_view re-resolves the labels — a tiny JSON); only plain
+    needles take the fast path."""
     if not (event.input.id == "filter-bar" and event.input.value.strip() != self._filter):
       return
     self._filter = event.input.value.strip()
     selected = self.query_one("#ledger-table", LedgerTable).selected_id()
+    if parse_group_filter(self._filter) is not None or parse_group_filter(
+      self._view.needle if self._view else ""
+    ) is not None:
+      self._refilter_soon_load(selected)
+      return
     self._refilter_soon(selected)
+
+  def _refilter_soon_load(self, focus_id: str | None = None) -> None:
+    """The debounce for a composition-changing keystroke: fire the full
+    _load_view (the group views are different compositions, not a
+    needle over the held one)."""
+    if self._filter_timer is not None:
+      self._filter_timer.stop()
+    self._filter_timer = self.set_timer(
+      _FILTER_DEBOUNCE_SECONDS, lambda: self._load_view(focus_id)
+    )
 
   def _accept_filter(self) -> None:
     """Enter in the filter bar: keep the filter (the bar stays visible,
@@ -651,6 +706,11 @@ class LedgerTUI(App[None]):
       self._filter_timer.stop()
       self._filter_timer = None
     selected = self.query_one("#ledger-table", LedgerTable).selected_id()
+    if parse_group_filter(self._filter) is not None or parse_group_filter(
+      self._view.needle if self._view else ""
+    ) is not None:
+      self._load_view(focus_id=selected)
+      return
     self._refilter(selected)
 
   def _clear_filter(self) -> None:
@@ -687,6 +747,28 @@ class LedgerTUI(App[None]):
 
   # --- the row actions (Phase A) + the entry form (Phase B) --------------------
 
+  def _is_group_row(self, entry_id: str) -> bool:
+    """The row ids that ARE groups (g####)."""
+    return entry_id.startswith("g") and entry_id[1:].isdigit()
+
+  def _drill_into_group(self, entry_id: str) -> None:
+    """Enter/space on a group rollup row: the label-contains filter for
+    THIS group's label goes into the filter (the bar shows it — Esc
+    unwinds), and the member view composes through the keystroke path
+    (the debounce; the plain-filter cursor re-landing does not apply —
+    the group view positions itself)."""
+    from financials.groups import find_group, load_groups
+
+    group = find_group(load_groups(), entry_id)
+    if group is None:
+      return
+    bar = self.query_one("#filter-bar", _FilterInput)
+    self._filter = "g:" + group.label
+    bar.add_class("visible")
+    bar.value = self._filter
+    self.set_focus(None)
+    self._load_view()
+
   def _entry_screen(self, entry: tuple, *, mode: str) -> EntryScreen | None:
     """The EntryScreen for the row's family — None on refusal (a group
     rollup is a display row): the refusal surfaces as a toast before any
@@ -694,13 +776,19 @@ class LedgerTUI(App[None]):
     business."""
     entry_id, entry_tuple = entry
     t, checking, savings, kind = entry_tuple
-    if entry_id.startswith("g") and entry_id[1:].isdigit():
-      self.notify(
-        "groep-rij is alleen-lezen (leden via hun eigen rijen)",
-        title="Niet te openen",
-        timeout=4,
-        severity="warning",
-      )
+    if self._is_group_row(entry_id):
+      if mode == "confirm":
+        # `C` keeps the Phase B refusal toast (a rollup is not editable,
+        # and confirm-with-edits is an EDIT flow).
+        self.notify(
+          "groep-rij is alleen-lezen (leden via hun eigen rijen)",
+          title="Niet te openen",
+          timeout=4,
+          severity="warning",
+        )
+        return None
+      # space/enter (edit-preview mode) DRILL IN.
+      self._drill_into_group(entry_id)
       return None
     return EntryScreen(mode, t, checking, savings, kind, today=self._today or date.today())
 

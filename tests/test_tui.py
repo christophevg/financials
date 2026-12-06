@@ -1238,3 +1238,105 @@ def test_filter_ignores_dialog_inputs(tmp_path, monkeypatch):
       assert app._filter == ""
 
   asyncio.run(scenario())
+
+
+# --- the g: group browser in the TUI (the owner's 2026-12-06 design) -------------
+
+
+def test_group_browser_drill_in_selection_member_edit(tmp_path, monkeypatch):
+  """The owner's flow, on the one-needle rule: `/` + `g:mc` over two
+  matching groups → the SELECTION list (one 📁 row per group; Enter on
+  a group row DRILLS IN — the bar becomes that label, the member view
+  composes with real member rows); Enter on a member row (after the
+  bar is accepted away) opens the usual entry form and a save stays in
+  the group view with the cursor re-landed; `/` pre-fills the bar, Esc
+  unwinds to the full main view. Ids captured from the stores, never
+  assumed."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _seed(journal)
+  cmd_add("2026-09-25", "Salaris", "Inkomsten", 2000.0, journal=journal)
+  jumbo_id = cmd_add("2026-09-26", "Jumbo", "Uitgaven", -20.0, journal=journal)[1].id
+  cafe_id = cmd_add("2026-09-26", "Cafe", "Uitgaven", -6.0, journal=journal)[1].id
+  cmd_add("2026-11-01", "Tanken", "Uitgaven", -60.0, journal=journal)
+  from financials import groups as groups_mod
+
+  groups_mod.create_group("MC november")
+  groups_mod.add_member("g0001", jumbo_id, cafe_id)
+  groups_mod.create_group("MC oktober")
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.pause()
+      table = app.query_one("#ledger-table")
+      rows_main = table.row_count
+      # `/` + the token via the bar: TWO matches → the selection list.
+      await pilot.press("slash")
+      await pilot.pause()
+      for ch in "g:mc":
+        await pilot.press(ch)
+      await pilot.pause()
+      import asyncio as _asyncio
+
+      await _asyncio.sleep(0.2)  # > the debounce: the composition switch fires
+      await pilot.pause()
+      assert app._view.rollup_note.startswith("Groepen (2)")
+      assert app._view.actuals and not app._view.group_members
+      names = [table.get_row_at(i)[1].plain for i in range(table.row_count) if table.row_ids[i]]
+      assert any("MC november (2)" in n for n in names)
+      assert any("MC oktober (0)" in n for n in names)
+      # The cursor landed on the first group row (the drill-in target).
+      assert app._is_group_row(table.selected_id() or "")
+      # The bar still has focus (typing); Enter #1 = accept (the filter
+      # stays, focus back to the table, cursor re-lands on the group row
+      # through the g: reload) — THEN Enter #2 on the group row: DRILL IN.
+      await pilot.press("enter")
+      await pilot.pause()
+      assert not app.query_one("#filter-bar").has_focus
+      assert app._filter == "g:mc"
+      assert app._is_group_row(table.selected_id() or "")
+      await pilot.press("enter")
+      await _asyncio.sleep(0.05)
+      await pilot.pause()
+      assert app._filter == "g:MC november"
+      assert app.query_one("#filter-bar").value == "g:MC november"
+      assert len(app._view.group_members) == 2
+      assert app._view.actuals == []  # the rollup is the note, not a row
+      names = [table.get_row_at(i)[1].plain for i in range(table.row_count) if table.row_ids[i]]
+      assert any("Jumbo" in n for n in names) and any("Cafe" in n for n in names)
+      # The cursor landed at the top (the members section) and the table
+      # holds focus (the drill handed it back — the bar isn't focused);
+      # onto the Jumbo member row, Enter: the usual entry form (edit).
+      jumbo_row = next(
+        i
+        for i in range(table.row_count)
+        if table.row_ids[i] and "Jumbo" in table.get_row_at(i)[1].plain
+      )
+      table.move_cursor(row=jumbo_row, scroll=False)
+      await pilot.press("enter")
+      await pilot.pause()
+      assert isinstance(app.screen, EntryScreen)
+      # The edit walk: Tab starts it (nothing is focused on open);
+      # through date/description/category, change the amount, submit
+      # (the walk's tail). A real change → save + rebuild.
+      entry_screen = app.screen
+      await pilot.press("tab", "tab", "tab", "tab")  # → the amount field
+      await pilot.pause()
+      entry_screen._fields["entry-amount"].value = "-21.00"
+      await pilot.press("enter")  # the walk's tail submits
+      await pilot.pause()
+      assert app._filter == "g:MC november"
+      member_amounts = [t.amount_eur for t in app._view.group_members]
+      assert sorted(member_amounts) == [-21.0, -6.0]  # the save re-composed the view
+      # Esc-in-the-bar clears back to the main view (full composition):
+      # `/` re-opens the bar pre-filled, Esc on it clears.
+      await pilot.press("slash")
+      await pilot.pause()
+      assert app.query_one("#filter-bar").value == "g:MC november"
+      await pilot.press("escape")
+      await pilot.pause()
+      assert app._filter == ""
+      assert app._view.group_members == []
+      assert app.query_one("#ledger-table").row_count == rows_main
+
+  asyncio.run(scenario())

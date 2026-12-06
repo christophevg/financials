@@ -10,7 +10,7 @@ expansions. The projection is a VIEW: nothing here writes stores.
 from __future__ import annotations
 
 import calendar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, timedelta
 
 from rich import box
@@ -18,6 +18,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.table import Table
 
+from financials.groups import Group
 from financials.journal import Journal, Ledger, load_ledger
 from financials.model import STATUS_ACTUAL, Transaction
 from financials.recurrences import (
@@ -375,7 +376,14 @@ class ViewRows:
   `future` rows are (Transaction, checking, savings) exactly as `_walk`
   emits them; `rollups` are (rollup_row, member_rows) as
   `_committed_rollups` emits them. Renderers derive section breaks from
-  the empty-list checks, never from label rows."""
+  the empty-list checks, never from label rows.
+
+  Group-member view (`g:` needle — group_members_view, below):
+  `history`+`actuals` carry the group's COMMITTED members as they sit in
+  the chain (real balances); `open`+`future` the uncommitted ones;
+  `rollup_note` says so and carries 📁 label (n) · totaal · date for the
+  renderers to show. `rollups` stays [] (the rollup is NOT a row — the
+  members are the rows here)."""
 
   history: list[Transaction]  # committed, OLDER than the actuals window (ascending)
   actuals: list[Transaction]
@@ -387,6 +395,188 @@ class ViewRows:
   today: date
   days: int
   project: int
+  rollup_note: str = ""
+  group_members: list[Transaction] = field(default_factory=list)
+
+
+# --- Group-member view (the `g:` needle) -------------------------------------
+
+
+def parse_group_filter(needle: str) -> str | None:
+  """Parse a `g:` filter needle into its BODY — the marker for "this
+  needle filters groups" plus the words to match labels against (a
+  CONTAINS match, case-insensitive; spaces are literal). "" (a bare
+  `g:`) = ALL groups. None for a non-group needle."""
+  text = (needle or "").strip()
+  if not text.startswith("g:"):
+    return None
+  return text[2:].strip().lower()
+
+
+def find_groups_by_label(body: str) -> list[Group]:
+  """All groups whose label CONTAINS the body (case-insensitive); ""
+  selects all groups. Order: the groups store's order."""
+  from financials.groups import load_groups
+
+  groups = load_groups()
+  if not body:
+    return groups
+  return [g for g in groups if body in g.label.lower()]
+
+
+def group_members_view(
+  body: str,
+  *,
+  today: date,
+  days: int,
+  project: int,
+) -> ViewRows | None:
+  """Inspect a group's members as rows (the `g:` filter). The body
+  CONTAINS-matches group labels:
+  - 1 match → the member view: committed members as chain rows (REAL
+    balances, no per-member store boots), landed-but-uncommitted in
+    OPEN, future instances in PROJECTIE. The rollup is NOT a row:
+    ViewRows.rollup_note carries 📁 label (n) · totaal for the
+    renderers, and dangling member ids surface in a footer line.
+  - 2+ matches → a SELECTION list: one 📁 rollup row per matching
+    group in `actuals` (sorted by label) — Enter/space drills in
+    (the TUI feeds the group's label back into the filter).
+  - 0 matches → None (the callers render the miss).
+
+  NOT journaled, nothing written — a view, exactly like the collapse.
+  The member ids keep working as row keys: EntryScreen family dispatch,
+  confirm, delete and date-nudge run on them AS USUAL.
+  """
+  from financials.groups import group_rollup, resolve_member, rollup_date
+  from financials.model import STATUS_EXPECTED, load_expected
+
+  matches_ = find_groups_by_label(body)
+  if not matches_:
+    return None
+  if len(matches_) > 1:
+    # The selection list: one rollup row per matching group. The
+    # rollup's member resolution is cheap (a few ids through the stored
+    # families); balance stays None (a summary row).
+    selection: list[Transaction] = []
+    for group in sorted(matches_, key=lambda g: g.label.lower()):
+      resolved = [t for t in (resolve_member(m) for m in group.members) if t is not None]
+      row = group_rollup(group, resolved)
+      row.status = STATUS_ACTUAL
+      row.balance_checking = None
+      row.balance_savings = None
+      selection.append(row)
+    return ViewRows(
+      history=[],
+      actuals=selection,
+      rollups=[],
+      open=[],
+      future=[],
+      footer=[],
+      needle="g:" + body.strip(),  # the drill-in source body (routing reads it)
+      today=today,
+      days=days,
+      project=project,
+      rollup_note=f"Groepen ({len(selection)}) — kies met enter · g:<label> opent",
+      group_members=[],  # the selection is NOT the member view
+    )
+
+  group = matches_[0]
+
+  # Resolve every member across the three id families. Committed members
+  # come from the LEDGER (already booted below — one boot, real balances,
+  # chain order); expected rows via find_entry; rule instances via
+  # _find_instance. Dangling ids (dropped expected rows, re-minted rules)
+  # are skipped but surface in the footer.
+  ledger = load_ledger_view()
+  expected = load_expected()
+  committed_members: list[Transaction] = []
+  uncommitted: list[Transaction] = []
+  dangling: list[str] = []
+  for member_id in group.members:
+    entry, _idx = ledger.find(member_id)
+    if entry is not None:
+      committed_members.append(
+        Transaction(
+          id=entry.id or "",
+          date=entry.date.isoformat(),
+          description=entry.description,
+          category_raw=entry.category,
+          category=entry.category,
+          amount_eur=entry.postings.get("checking"),
+          status=STATUS_ACTUAL,
+          balance_checking=entry.balances.get("checking"),
+          balance_savings=entry.balances.get("savings"),
+        )
+      )
+      continue
+    from financials.model import find_entry
+
+    expected_row = find_entry(member_id, [], expected)
+    if expected_row is not None:
+      if expected_row.date <= today.isoformat():
+        uncommitted.append(expected_row)
+      else:
+        uncommitted.append(expected_row)  # band split below, once, by date
+      continue
+    from financials.recurrence_cli import _find_instance
+
+    hit = _find_instance(member_id)
+    if hit is not None:
+      rule_hit, occurrence = hit
+      uncommitted.append(
+        Transaction(
+          id=member_id,
+          date=occurrence.isoformat(),
+          description=rule_hit.description,
+          category_raw=rule_hit.category,
+          category=rule_hit.category,
+          amount_eur=rule_hit.amount,
+          status=STATUS_EXPECTED,
+        )
+      )
+      continue
+    dangling.append(member_id)
+
+  iso_today = today.isoformat()
+  open_members = [
+    (t, t.balance_checking, t.balance_savings) for t in uncommitted if t.date <= iso_today
+  ]
+  future_members = [(t, None, None) for t in uncommitted if t.date > iso_today]
+  open_members.sort(key=lambda row: (row[0].date, row[0].id))
+  future_members.sort(key=lambda row: (row[0].date, row[0].id))
+
+  # Committed members: the ledger's chain rows keep their real balances;
+  # ascending by (date, id) is build_view's own history convention.
+  committed_members.sort(key=lambda t: (t.date, t.id))
+
+  all_resolved = committed_members + [row[0] for row in open_members + future_members]
+  total = round(sum(t.amount_eur or 0.0 for t in all_resolved), 2)
+  note = "📁 {} ({}) · totaal {}".format(
+    group.label,
+    len(all_resolved),
+    f"€{_fmt(total)}" if all_resolved else "—",
+  )
+  footer: list[str] = []
+  if dangling:
+    footer.append("niet gevonden: " + ", ".join(dangling[:8]) + (" …" if len(dangling) > 8 else ""))
+  if all_resolved:
+    when = rollup_date(group, all_resolved)
+    footer.append(f"rollup-datum: {when.isoformat()} (leden-totaal {f'€{_fmt(total)}'})")
+  view = ViewRows(
+    history=[],  # the group view has no history/actuals bands
+    actuals=[],
+    rollups=[],
+    open=open_members,
+    future=future_members,
+    footer=footer,
+    needle="g:" + body.strip(),  # verbatim: the TUI's routing reads it
+    today=today,
+    days=days,
+    project=project,
+    rollup_note=note,
+    group_members=committed_members,  # the committed band rides here
+  )
+  return view
 
 
 def build_view(
@@ -412,8 +602,32 @@ def build_view(
   `filter` (grep): case-insensitive substring on description, category
   or id; a VIEW aid only — it limits which rows are shown in both
   windows (actuals + projection), while balances and the footer are
-  always computed from the full unfiltered chain."""
+  always computed from the full unfiltered chain. A `g:body` needle
+  switches to the GROUP browser (group_members_view): ONE body, a
+  contains match against group labels — 1 match → the member view
+  (inspectable/editable as usual), 2+ → the selection list, 0 → the
+  miss; spaces in the body are literal."""
   today = today or date.today()
+  gd = parse_group_filter(filter or "")
+  if gd is not None:
+    view = group_members_view(gd, today=today, days=days, project=project)
+    if view is None:
+      # Unresolved body: an EMPTY group view carrying the miss, so
+      # renderers say so instead of falling back to the full ledger.
+      return ViewRows(
+        history=[],
+        actuals=[],
+        rollups=[],
+        open=[],
+        future=[],
+        footer=[],
+        needle="g:" + gd,  # routing verbatim: Esc/keystrokes read the body
+        today=today,
+        days=days,
+        project=project,
+        rollup_note=f"Geen groep voor 'g:{gd}'",
+      )
+    return view
   walk, anchor = _projection_walk(today, project=project)
   committed = [row for row in view_rows() if not row.description.startswith(_STRUCTURAL)]
 
@@ -528,6 +742,19 @@ def print_ledger_view(days: int, project: int, filter: str | None = None) -> Non
 
   for r in _render_actual_rows(view.actuals):
     table.add_row(r[0], r[1], r[2], r[3], f"{r[4]:+,.2f}", _fmt_balance(r[5]), _fmt_balance(r[6]))
+  # Group-member view (`g:` needle): the committed members are their own
+  # band (the TUI's GEBOEKT section) — the rollup itself is the header
+  # note, never a row.
+  for t in view.group_members:
+    table.add_row(
+      t.id,
+      t.date,
+      t.description,
+      t.category,
+      f"{t.amount_eur:+,.2f}",
+      _fmt_balance(t.balance_checking),
+      _fmt_balance(t.balance_savings),
+    )
   # Rollup rows are already seated inside view.actuals (at the last
   # member's chain position) — nothing to place here anymore.
 
@@ -562,7 +789,11 @@ def print_ledger_view(days: int, project: int, filter: str | None = None) -> Non
       )
   console.print(table)
 
-  if not view.actuals and not view.open and not view.future and not view.rollups:
+  if view.rollup_note:
+    console.print(f"[bold]{escape(view.rollup_note)}[/bold]")
+
+  empty = not (view.actuals or view.group_members or view.open or view.future or view.rollups)
+  if empty:
     if needle:
       console.print(f"[dim]Geen rijen die matchen '{needle}'.[/dim]")
     else:

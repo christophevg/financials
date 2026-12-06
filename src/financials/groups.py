@@ -26,7 +26,7 @@ from rich import box
 from rich.console import Console
 from rich.table import Table
 
-from financials.model import Transaction, find_entry, load_expected
+from financials.model import STATUS_EXPECTED, Transaction, find_entry, load_expected
 
 console = Console()
 
@@ -183,16 +183,22 @@ def _rule_dates(rule) -> list[date]:
 
 def rollup_date(group: Group, rows: list[Transaction]) -> date:
   """The group's rollup date: its own ISO date when set (the payment
-  date), else the members' max date."""
+  date), else the members' max date (no resolvable member → today is
+  NOT derivable here; the caller passes such rows as empty and reads
+  the group's own date only — an empty rows + no group date → the
+  epoch guard below)."""
   if group.date:
     return date.fromisoformat(group.date)
+  if not rows:
+    return date(1970, 1, 1)
   return max(date.fromisoformat(t.date) for t in rows if t.date)
 
 
 def group_rollup(group: Group, rows: list[Transaction]) -> Transaction:
   """The virtual rollup row standing in for the group's members:
   id = the group id (g####), description = 📁 label (count), amount =
-  the member sum."""
+  the member sum. rows may be empty (a selection-list row for an
+  unresolvable group): STATUS_EXPECTED, amount 0."""
   return Transaction(
     id=group.id,
     date=rollup_date(group, rows).isoformat(),
@@ -200,7 +206,7 @@ def group_rollup(group: Group, rows: list[Transaction]) -> Transaction:
     category_raw=group.category,
     category=group.category,
     amount_eur=round(sum(t.amount_eur or 0.0 for t in rows), 2),
-    status=rows[0].status,
+    status=rows[0].status if rows else STATUS_EXPECTED,
     note=f"groep: leden = {', '.join(t.id for t in rows)}",
   )
 
