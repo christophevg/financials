@@ -5,3 +5,10 @@ lint = ["LINT_FLAGS"]
 
 [tools.write]
 allow_overwrite = true
+
+[plugins]
+enabled = true
+packages = [ "c4" ]
+
+[plugins.trusted]
+c4  = true

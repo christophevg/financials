@@ -1,4 +1,3 @@
-YOKER_FROM=../yoker
 -include ~/.yoker/Makefile
 
 # --- financials -----------------------------------------------------------
