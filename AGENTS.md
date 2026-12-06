@@ -71,30 +71,52 @@ tracked files — source, tests, docs, scripts, and commit messages.
 - `view`, `add`, `delete`, `edit`, `report` are thin wrappers over `run`.
 - CLI: `tui [--days X]` = scrollable view (Textual; package
   `src/financials/tui/` — `__init__.py` view + dialogs, `add.py` the
-  add dialog). Consumes `ledger_view.build_view` (the composition as
-  data — one composition, `list` and TUI both render from it; knobs:
-  `days_back`, `projection_horizon`, `today` for tests). The table
-  holds the FULL committed history (build_view's `history` list,
-  ascending); initial position: PROJECTIE separator at the viewport
-  bottom with the 10 rows above it from the top (no projection → last
-  row); cursor rests on the anchor. Keys ↑/↓ j/k, PgUp/PgDn, Home/End,
-  q/Esc. Step 2 (in): Enter opens the readonly `DetailScreen` (full
-  row data + provenance status; `_entries` maps row-key id → (entry,
-  checking, savings, kind)); Esc/q closes. The dialog composes from
-  the entry tuple — the editable step reuses this screen. Step 3: `a`
-  opens the `AddScreen` form (`tui/add.py`, dismisses the new id): a
-  native Textual form whose RULES are imported from the CLI modules
+  add form, `entry.py` the entry form, `rules.py` the rule form).
+  Consumes `ledger_view.build_view` (the composition as data — one
+  composition, `list` and TUI both render from it; knobs: `days_back`,
+  `projection_horizon`, `today` for tests, `filter` for the `/` bar).
+  The table holds the FULL committed history (build_view's `history`
+  list, ascending); initial position: PROJECTIE separator at the
+  viewport bottom with the 10 rows above it from the top (no
+  projection → last row); cursor rests on the anchor. Keys ↑/↓ j/k,
+  PgUp/PgDn, Home/End, q/Esc. Space/Enter on a row opens the
+  `EntryScreen` (tui/entry.py — the ONE form for actual/expected/
+  rule-instance rows; group rollups refuse; DetailScreen is deleted):
+  opens with NOTHING focused (`AUTO_FOCUS = ""` — None inherits the
+  App's `*` and steals focus; same for the rule form; the app pins
+  `AUTO_FOCUS = "#ledger-table"` because the default `*` matched the
+  display:none filter bar and an invisible focused Input swallowed
+  every keypress); a save dispatches the family through the CLI cores
+  (cmd_update / _move_to_expected / _commit_expected / commit_instance);
+  Esc or unchanged submit touches nothing. `C` = same form in
+  confirm-mode. `a` opens the `AddScreen` form (`tui/add.py`): native
+  widgets whose RULES are imported from the CLI modules
   (entry._validate / commands.projected_checking / cmd_add /
   expected.add_expected) — same dispatch as the CLI (future date →
-  expected register). Enter walks the fields, Esc cancels, the saldo
-  gate compares against a fresh projection. The category is a fuzzy
-  autocomplete (`textual-autocomplete`, screen-level overlay — never a
-  grid child: that shifts the layout): focus opens the full approved
-  list, typing narrows, completion advances; Enter on a hidden
-  dropdown accepts an exact approved category only. Post-save the table
-  rebuilds via build_view (table.clear + row_ids reset — the parallel
-  list is ours) and the cursor lands on the new row; a toast confirms
-  the id.
+  expected register); the saldo gate compares against a fresh
+  projection. `r` opens the `RuleScreen` (tui/rules.py — ADD-ONLY rule
+  form; rule editing stays CLI): `_validate` / `_parse_amount` /
+  `_snap_to_weekday` / fully-flagged `add_recurrence` are the rule
+  cores; End-submits the walk (the _focus_next tail); weekday tokens
+  (ma..zo, mon..sun) in Start snap the anchor forward. All three forms
+  share the fuzzy category autocomplete (`textual-autocomplete`,
+  screen-level overlay — never a grid child: that shifts the layout):
+  focus opens the full approved list, typing narrows, completion
+  advances; Enter on a hidden dropdown accepts an exact approved
+  category only. Every save rebuilds the table via build_view
+  (table.clear + row_ids reset — the parallel list is ours) and lands
+  the cursor. `c` zero-prompt-confirms, `C` opens the entry form in
+  confirm mode; Phase A quick actions: shift+↑/↓ date-nudge (actuals
+  only), backspace the delete modal. `/` filter: a `_FilterInput` bar
+  (Enter keeps — stays visible; Esc clears; subclass needed: plain
+  Input blurs on escape and the app's q/escape=quit would fire). Perf:
+  the engine work (journal boot + per-row hash verify, projection
+  walk) runs ONCE in `_load_view` (mount + after every save); per
+  keystroke `_refilter` re-applies ONLY the needle to the held
+  composition and refills the table, debounced 0.12 s
+  (`_FILTER_DEBOUNCE_SECONDS`) — a full build_view per keystroke was
+  slug-gish on real histories. The filtered view re-lands the cursor
+  on its row when it survives the filter.
 - CLI: `confirm [ID]` = zero-prompt confirm of open entries (landed
   `e####` / `r:-hash`; committed `t####` = no-op; `g####` = group
   multi-confirm; bare = OPEN-section picker). Fast path; `edit <id>`
