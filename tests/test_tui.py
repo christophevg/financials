@@ -13,12 +13,14 @@ from __future__ import annotations
 import asyncio
 from datetime import date
 
+from textual.widgets import Static
+
 from financials.commands import cmd_add
 from financials.config import FinancialsConfig
 from financials.journal import Journal
 from financials.ledger_view import build_view
 from financials.model import STATUS_EXPECTED, Transaction, save_expected
-from financials.recurrences import Recurrence, save_recurrences
+from financials.recurrences import Recurrence, load_recurrences, save_recurrences
 from financials.tui import KIND_COMMITTED, LedgerTUI
 from financials.tui.add import (
   _FIELD_ORDER,
@@ -955,5 +957,284 @@ def test_backspace_on_rule_instance_suppresses_the_occurrence(tmp_path, monkeypa
       from financials.recurrences import load_recurrences
 
       assert load_recurrences()[0].exceptions == [TEST_TODAY.isoformat()]
+
+  asyncio.run(scenario())
+
+
+# --- Phase C: the rule form (`r`) ----------------------------------------------
+
+
+def rule_screen(app):  # type: ignore[no-untyped-def]
+  """The pushed RuleScreen (the caller has already pressed `r`)."""
+  from financials.tui.rules import RuleScreen
+
+  screen = app.screen
+  assert isinstance(screen, RuleScreen)
+  return screen
+
+
+def test_r_opens_rule_form_with_defaults_and_esc_cancels(tmp_path, monkeypatch):
+  """`r` opens the RuleScreen with the CLI's defaults (frequentie
+  monthly, dag/maand/start from the pinned TEST_TODAY, end empty);
+  Esc cancels — no rule is stored."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _categories(monkeypatch, tmp_path)
+  _seed(journal)
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.press("r")
+      await pilot.pause()
+      screen = rule_screen(app)
+      assert screen._fields["rule-frequency"].value == "monthly"
+      assert screen._fields["rule-day"].value == "28"
+      assert screen._fields["rule-month"].value == "9"
+      assert screen._fields["rule-start"].value == "2026-09-28"
+      assert screen._fields["rule-end"].value == ""
+      # Opens with nothing focused (the entry.py contract — space closes).
+      assert not screen._fields["rule-description"].has_focus
+      await pilot.press("escape")
+      await pilot.pause()
+      assert not isinstance(app.screen, type(screen))  # closed
+      assert load_recurrences() == []  # nothing stored
+
+  asyncio.run(scenario())
+
+
+def test_rule_form_monthly_save_expands_projection(tmp_path, monkeypatch):
+  """The happy monthly path: fill omschrijving/categorie/bedrag, Enter
+  the rest (defaults) — the rule persists with the CLI defaults (day
+  28, start today) and the rebuilt view's PROJECTIE shows Oct-28 (the
+  Sep-28 instance is today → OPEN/actuals window, not PROJECTIE)."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _categories(monkeypatch, tmp_path)
+  _seed(journal)
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.press("r")
+      await pilot.pause()
+      screen = rule_screen(app)
+      screen._fields["rule-description"].value = "Cursus"
+      screen._fields["rule-category"].value = "Uitgaven"
+      screen._fields["rule-amount"].value = "-45.00"
+      await pilot.pause()
+      # Enter-walk: description → category → amount → frequency →
+      # day → month → start → end-submits. (Category exact → accepted.)
+      await pilot.press("enter", "enter", "enter", "enter", "enter", "enter", "enter", "enter")
+      await pilot.pause()
+      from financials.tui.rules import RuleScreen as RS
+
+      assert not isinstance(app.screen, RS)  # dialog closed
+      rules = load_recurrences()
+      assert len(rules) == 1
+      rule = rules[0]
+      assert rule.description == "Cursus"
+      assert rule.category == "Uitgaven"
+      assert rule.amount == -45.0
+      assert rule.frequency == "monthly"
+      assert rule.day == 28
+      assert rule.start == "2026-09-28"
+      # The projection re-expanded: the rule's first FUTURE instance is
+      # visible in the table (row keys carry r:-ids).
+      table = app.query_one("#ledger-table")
+      from financials.recurrences import instance_id as _iid
+
+      assert _iid(rule, date(2026, 10, 28)) in table.row_ids
+
+  asyncio.run(scenario())
+
+
+def test_rule_form_weekly_anchor_snaps_start(tmp_path, monkeypatch):
+  """Weekly + a weekday token in the Start field: the token snaps the
+  anchor forward (`vr` from 2026-09-28 = Monday → 2026-10-02)."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _categories(monkeypatch, tmp_path)
+  _seed(journal)
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.press("r")
+      await pilot.pause()
+      screen = rule_screen(app)
+      screen._fields["rule-description"].value = "Boodschappen-auto"
+      screen._fields["rule-category"].value = "Uitgaven"
+      screen._fields["rule-amount"].value = "-60.00"
+      screen._fields["rule-frequency"].value = "weekly"
+      screen._fields["rule-start"].value = "vr"
+      await pilot.pause()
+      await pilot.press("enter", "enter", "enter", "enter", "enter", "enter", "enter", "enter")
+      await pilot.pause()
+      rules = load_recurrences()
+      assert len(rules) == 1
+      assert rules[0].frequency == "weekly"
+      assert rules[0].start == "2026-10-02"  # Friday on/after 2026-09-28
+
+  asyncio.run(scenario())
+
+
+def test_rule_form_rejections_render_inline(tmp_path, monkeypatch):
+  """Untouched submit (bedrag 0) and a non-approved category are
+  refused INLINE (the dialog stays open, nothing is stored); the
+  error Static carries the reason."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _categories(monkeypatch, tmp_path)
+  _seed(journal)
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.press("r")
+      await pilot.pause()
+      screen = rule_screen(app)
+      # Untouched: enter-with-nothing-focused submits as-is → rejected.
+      await pilot.press("enter")
+      await pilot.pause()
+      error = str(screen.query_one("#rule-error", Static).render())
+      assert "bedrag" in error
+      assert load_recurrences() == []  # nothing stored
+      # Bad category: typed value refused on the walk, dialog stays.
+      # (Submit #1 focused the amount field — its walk starts THERE:
+      # 6 Enters = amount→freq→day→month→start→end→submit.)
+      screen._fields["rule-description"].value = "Test"
+      screen._fields["rule-category"].value = "NietGoedgekeurd"
+      screen._fields["rule-amount"].value = "-10.00"
+      await pilot.pause()
+      await pilot.press("enter", "enter", "enter", "enter", "enter", "enter")
+      await pilot.pause()
+      error = str(screen.query_one("#rule-error", Static).render())
+      assert "goedgekeurd" in error
+      assert isinstance(app.screen, type(screen))  # still open
+      assert load_recurrences() == []
+
+  asyncio.run(scenario())
+
+
+# --- Phase C: the `/` filter -----------------------------------------------------
+
+
+def test_slash_filter_live_filters_and_esc_clears(tmp_path, monkeypatch):
+  """`/` opens the bar; typing rebuilds the view per keystroke (only
+  matching rows remain, in every section); Esc clears back to the
+  unfiltered view. Balances never move (build_view's view-aid
+  contract) — the checking column of a surviving row is identical.
+  Entry ids are content hashes — captured from the table, never
+  assumed."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _seed(journal)
+  cmd_add("2026-09-25", "Salaris", "Inkomsten", 2000.0, journal=journal)
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.pause()
+      table = app.query_one("#ledger-table")
+      rows_before = table.row_count
+      # The Huur row, pre-filter: (id, checking cell) as (id, balance cell).
+      huur_id = next(
+        rid
+        for rid in table.row_ids
+        if rid and "Huur" in table.get_row_at(table.row_ids.index(rid))[1].plain
+      )
+      saldo_before = table.get_row_at(table.row_ids.index(huur_id))[3].plain
+      await pilot.press("slash")
+      await pilot.pause()
+      bar = app.query_one("#filter-bar")
+      assert bar.has_focus
+      # Typing live-filters: only Huur rows survive (case-insensitive).
+      # The rebuild is debounced (0.12 s after the last keystroke) —
+      # sleep past it; pilot.pause() does not wait for timers.
+      await pilot.press("h", "u", "u", "r")
+      await pilot.pause()
+      assert bar.value == "huur"
+      import asyncio as _asyncio
+
+      await _asyncio.sleep(0.2)  # > _FILTER_DEBOUNCE_SECONDS
+      await pilot.pause()
+      cells = table.get_row_at(table.cursor_row)
+      assert "Huur" in cells[1].plain
+      names = [table.get_row_at(i)[1].plain for i in range(table.row_count) if table.row_ids[i]]
+      assert all("huur" in n.lower() for n in names)
+      assert table.row_count < rows_before
+      # The surviving row's balance column is untouched.
+      row = table.get_row_at(table.row_ids.index(huur_id))
+      assert row[3].plain == saldo_before
+      # Esc clears: back to the full unfiltered view.
+      await pilot.press("escape")
+      await pilot.pause()
+      assert bar.value == ""
+      assert table.row_count == rows_before
+      assert app._filter == ""
+
+  asyncio.run(scenario())
+
+
+def test_filter_keeps_on_enter_and_cursor_survives(tmp_path, monkeypatch):
+  """Enter in the bar keeps the filter (the view stays filtered, focus
+  back to the table); the cursor re-lands on its row when the row
+  survives a later, narrower filter."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _seed(journal)
+  cmd_add("2026-09-20", "Huur december", "Uitgaven", -1.0, journal=journal)
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=30, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.pause()
+      table = app.query_one("#ledger-table")
+      # Park the cursor on the Boodschappen row (its id is a hash —
+      # address by description).
+      target_id = next(
+        rid
+        for rid in table.row_ids
+        if rid and "Boodschappen" in table.get_row_at(table.row_ids.index(rid))[1].plain
+      )
+      table.move_cursor(row=table.get_row_index(target_id), scroll=False)
+      await pilot.press("slash")
+      await pilot.pause()
+      await pilot.press("b", "o", "o")
+      await pilot.pause()
+      # "boo" narrows to Boodschappen (not the Huur rows).
+      cells = table.get_row_at(table.cursor_row)
+      assert "Boodschappen" in cells[1].plain
+      assert table.selected_id() == target_id
+      # Enter keeps the filter and the cursor.
+      await pilot.press("enter")
+      await pilot.pause()
+      assert app._filter == "boo"
+      assert table.selected_id() == target_id
+      assert not app.query_one("#filter-bar").has_focus  # back to the table
+
+  asyncio.run(scenario())
+
+
+def test_filter_ignores_dialog_inputs(tmp_path, monkeypatch):
+  """The app-level Changed handler only acts on the filter bar: typing
+  in the add dialog's inputs must not rebuild the ledger view."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _categories(monkeypatch, tmp_path)
+  _seed(journal)
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      await pilot.pause()
+      table = app.query_one("#ledger-table")
+      rows_before = table.row_count
+      await pilot.press("a")
+      await pilot.pause()
+      from financials.tui.add import AddScreen
+
+      screen = app.screen
+      assert isinstance(screen, AddScreen)
+      screen._fields["add-description"].value = "x"
+      await pilot.pause()
+      # No rebuild fired: the row count is unchanged and the filter
+      # state untouched.
+      assert app.query_one("#ledger-table").row_count == rows_before
+      assert app._filter == ""
 
   asyncio.run(scenario())

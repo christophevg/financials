@@ -1,13 +1,14 @@
 """The TUI: a scrollable ledger view — Textual App + DataTable,
 consuming build_view (the same composition as `list`; one composition,
-two renderers) — the step-2 entry form and the step-3 add dialog
-(`a`, implemented in tui/add.py).
+two renderers) — the entry form (tui/entry.py), the add dialog
+(`a`, tui/add.py) and the rule form (`r`, tui/rules.py).
 
 Keys: up/down (j/k) move the row cursor one row; pageup/pagedown by
 page; home/end jump to the first/last row; q or escape quits; `a`
-opens the add dialog; space/enter opens the ENTRY FORM (Phase B — the
-editable replacement of the readonly detail dialog, tui/entry.py),
-`c` zero-prompt confirms, `C` opens the same form in confirm mode.
+opens the add dialog; space/enter opens the ENTRY FORM (the editable
+replacement of the readonly detail dialog), `c` zero-prompt confirms,
+`C` opens the same form in confirm mode; `r` opens the rule-add form
+(Phase C); `/` starts the live filter (Phase C).
 The DataTable clamps at the first/last row by itself (no offset math
 here) and auto-scrolls the viewport when the cursor reaches a screen
 edge. The table holds the FULL committed history above the actuals
@@ -26,19 +27,32 @@ flush at the right edge. Rows are mixed-height (add_row height=2);
 only the initial-position scroll math needs line offsets — cursor,
 keys and dialogs stay row-based.
 
-Step 2: space/enter on an entry row opens the EntryScreen (the ONE
-form for actual/expected/rule-instance rows; group rollups refuse). It
-opens with nothing focused — space closes the preview, the first Tab
-starts the field walk; a save that changed something dispatches the
-family through the CLI cores (cmd_update / _move_to_expected /
+The entry form (space/enter on a row): the ONE form for
+actual/expected/rule-instance rows (group rollups refuse). It opens
+with nothing focused — space closes the preview, the first Tab starts
+the field walk; a save that changed something dispatches the family
+through the CLI cores (cmd_update / _move_to_expected /
 _commit_expected / commit_instance) and lands the cursor; Esc or an
 unchanged submit touches nothing. `C` opens the same form in
 confirm-mode on a pending row.
 
-Step 3: `a` opens the AddScreen form (native widgets; the validation
-and save rules are imported from the CLI modules). On save the table
-rebuilds from a fresh build_view and the cursor lands on the newly
-added row; a toast confirms the new id.
+`a` opens the AddScreen form (native widgets; the validation and save
+rules are imported from the CLI modules). On save the table rebuilds
+from a fresh build_view and the cursor lands on the newly added row; a
+toast confirms the new id.
+
+Phase C: `r` opens the RuleScreen (tui/rules.py — add-only rule form,
+the CLI's recurrence cores validate and persist; on save the PROJECTIE
+section re-expands with the new rule's instances). `/` opens the
+filter bar (`_FilterInput`): live filtering through build_view's
+`filter` semantics — a VIEW aid (balances and positions never move,
+its own contract). The expensive engine work (journal boot, fold
+verify, projection walk) runs ONCE per mutation via _load_view; per
+keystroke _refilter re-applies ONLY the needle to the held
+composition and refills the table (debounced, 0.12 s — typing bursts
+coalesce). The filtered view re-lands the cursor on its row when the
+row survives the filter; Enter keeps (the bar stays visible), Esc
+clears (full rebuild).
 """
 
 from __future__ import annotations
@@ -53,16 +67,26 @@ from textual.binding import Binding
 from textual.containers import Container
 from textual.geometry import Size
 from textual.screen import ModalScreen
+from textual.timer import Timer
 from textual.widgets import DataTable, Input, Static
 from textual.widgets._data_table import RowDoesNotExist
 
 from financials.ledger_view import ViewRows, _fmt, build_view
 from financials.model import Transaction
+from financials.recurrences import load_recurrences
 from financials.tui.actions import ActionError, confirm_row, delete_row, nudge_row
 from financials.tui.add import AddScreen
 from financials.tui.entry import EntryScreen
+from financials.tui.rules import RuleScreen
 
 _DASH = "—"
+
+# The filter's live rebuild: the engine work (journal boot, fold-verify,
+# projection walk) runs ONCE — per keystroke only the needle re-applies
+# to the fresh composition and the table refills. This debounce just
+# coalesces typing bursts so mid-word refill costs stay off the
+# interactive path.
+_FILTER_DEBOUNCE_SECONDS = 0.12
 
 # The initial view: lines above the anchor (PROJECTIE separator) that
 # must be visible from the top of the viewport. Line-based because
@@ -234,6 +258,27 @@ class DeleteModal(ModalScreen[tuple[str | None, str | None]]):
     self.dismiss((None, None))
 
 
+class _FilterInput(Input):
+  """The `/` filter bar: Esc clears the filter and returns to the table
+  (a plain Input blurs on escape — the app's `q`/escape=quit binding
+  would fire instead); Enter keeps the filter."""
+
+  BINDINGS = [
+    Binding("escape", "clear_filter", "Wis filter", show=False),
+    Binding("enter", "accept_filter", "Filteren", show=False),
+  ]
+
+  def action_clear_filter(self) -> None:
+    app = self.app
+    if isinstance(app, LedgerTUI):
+      app._clear_filter()
+
+  def action_accept_filter(self) -> None:
+    app = self.app
+    if isinstance(app, LedgerTUI):
+      app._accept_filter()
+
+
 class LedgerTUI(App[None]):
   """The scrollable ledger (step 1): pinned header, scrollable rows
   filling the terminal height, pinned footer. The table holds the full
@@ -251,6 +296,13 @@ class LedgerTUI(App[None]):
   #ledger-table {
     height: 1fr;
   }
+  #filter-bar {
+    height: auto;
+    display: none;
+  }
+  #filter-bar.visible {
+    display: block;
+  }
   #kasboek-footer {
     height: auto;
     dock: bottom;
@@ -260,6 +312,8 @@ class LedgerTUI(App[None]):
 
   BINDINGS = [
     Binding("a", "add", "Toevoegen"),
+    Binding("r", "new_rule", "Nieuwe regel"),
+    Binding("slash", "start_filter", "Filteren"),
     Binding("space", "open_entry", "Openen", show=False),
     Binding("enter", "open_entry", "Openen", show=False),
     Binding("c", "confirm", "Bevestigen"),
@@ -275,6 +329,12 @@ class LedgerTUI(App[None]):
 
   theme = "textual-light"
 
+  # The App's AUTO_FOCUS default "*" matches the first focusable widget
+  # in compose order — the (display:none) filter bar — and an invisible
+  # focused Input swallows every keypress. The LEDGER TABLE is the
+  # startup focus target.
+  AUTO_FOCUS = "#ledger-table"
+
   def __init__(self, days_back: int = 3, today: date | None = None) -> None:
     super().__init__()
     self._days_back = days_back
@@ -282,12 +342,15 @@ class LedgerTUI(App[None]):
     self._window_start: str = ""
     self._view: ViewRows | None = None
     self._entries: dict[str, tuple] = {}
+    self._filter: str = ""  # "" when unfiltered (build_view's `filter`)
+    self._filter_timer: Timer | None = None  # the live-rebuild debounce
     # Line heights per table row (entries 2, separators 1) — the
     # line-based scroll math in _position_at.
     self._row_heights: list[int] = []
 
   def compose(self) -> ComposeResult:
     yield Static("", id="kasboek-header")
+    yield _FilterInput(placeholder="/ filter (omschrijving, categorie, id)", id="filter-bar")
     table = LedgerTable(id="ledger-table")
     table.add_column("Datum", key="date")
     table.add_column("Transactie", key="entry")
@@ -303,7 +366,10 @@ class LedgerTUI(App[None]):
   def _load_view(self, focus_id: str | None = None) -> None:
     """(Re)build the composition and render it — on_mount, and after
     every save that changed the ledger (with the cursor re-landed on
-    the affected row)."""
+    the affected row). The expensive engine work (journal boot with its
+    per-row hash verify, the projection walk) runs here; the `/`
+    filter deliberately does NOT come through this path per keystroke —
+    see _refilter."""
     today = self._today or date.today()
     self._window_start = (today - timedelta(days=self._days_back)).isoformat()
     self._view = build_view(
@@ -312,9 +378,64 @@ class LedgerTUI(App[None]):
       days_back=self._days_back,
       projection_horizon=date(today.year, 12, 31),
       today=today,
+      filter=self._filter,
     )
     assert self._view is not None
     self._fill_table(self._view, focus_id=focus_id)
+
+  def _refilter(self, focus_id: str | None = None) -> None:
+    """The `/` filter's fast path: re-apply ONLY the needle to the
+    freshly composed view and refill the table. build_view applies the
+    needle last (matches()/needling runs on composed rows, after the
+    engine walk) — so holding this view's engine data and re-running
+    just its filter stage reproduces exactly what a full build_view
+    would compose NOW, at a fraction of the cost (no journal boot, no
+    fold-verify, no projection). Data freshness: the composition still
+    reflects the last mutation — the app re-runs the full _load_view
+    after every save anyway; a stale-millisecond filter view between
+    keystrokes is invisible. Balances/positions never move here —
+    build_view's own view-aid contract, carried over. focus_id passes
+    a cursor re-landing (the keystroke path: the row under the cursor
+    when the filter changed)."""
+    base = self._view
+    assert base is not None  # on_mount always built it first
+    needle = self._filter.strip().lower()
+
+    def matches(t: Transaction) -> bool:
+      if not needle:
+        return True
+      return (
+        needle in t.description.lower()
+        or needle in (t.category or "").lower()
+        or needle in (t.id or "").lower()
+      )
+
+    open_rows = [(t, c, s) for t, c, s in base.open if matches(t)]
+    future = [(t, c, s) for t, c, s in base.future if matches(t)]
+    history = [row for row in base.history if matches(row)]
+    actuals = [row for row in base.actuals if matches(row)]
+    filtered = ViewRows(
+      history=history,
+      actuals=actuals,
+      rollups=[],  # rollups are pre-seated inside history/actuals by build_view
+      open=open_rows,
+      future=future,
+      footer=base.footer,
+      needle=needle,
+      today=base.today,
+      days=base.days,
+      project=base.project,
+    )
+    self._fill_table(filtered, focus_id=focus_id)
+
+  def _refilter_soon(self, focus_id: str | None = None) -> None:
+    """The debounce: coalesce a typing burst into one _refilter (the
+    timer's callback carries the cursor re-landing through)."""
+    if self._filter_timer is not None:
+      self._filter_timer.stop()
+    self._filter_timer = self.set_timer(
+      _FILTER_DEBOUNCE_SECONDS, lambda: self._refilter(focus_id)
+    )
 
   def _fill_table(self, view: ViewRows, focus_id: str | None = None) -> None:
     """Render the composed view into the table and the pinned strips.
@@ -364,8 +485,8 @@ class LedgerTUI(App[None]):
 
     hint = (
       "↑/↓ of j/k: regel · PgUp/PgDn: pagina · Home/End: begin/eind · "
-      "space/enter: openen · shift+↑/↓: datum ±1 · a: nieuw · c: bevestig · "
-      "C: bevestig+ · bakspatie: verwijder · q: afsluiten"
+      "space/enter: openen · shift+↑/↓: datum ±1 · a: nieuw · r: nieuwe regel · "
+      "c: bevestig · C: bevestig+ · /: filter · bakspatie: verwijder · q: afsluiten"
     )
     lines = [f"[dim]{escape(line)}[/dim]" for line in view.footer]
     lines.append(f"[dim]{hint}[/dim]")
@@ -385,7 +506,14 @@ class LedgerTUI(App[None]):
       # cursor sits on that row, so ↓ continues from what you see.
       anchor = self._initial_anchor_row(table)
       table.call_after_refresh(self._position_at, table, anchor)
-    table.focus()
+    # Focus returns to the table — UNLESS the filter bar is open or a
+    # modal screen owns the focus (a rebuild firing under an open
+    # dialog must not steal back its input's focus mid-typing).
+    if (
+      not isinstance(self.screen, ModalScreen)
+      and not self.query_one("#filter-bar", _FilterInput).has_focus
+    ):
+      table.focus()
 
   @staticmethod
   def _focus_row(table: LedgerTable, row: int) -> None:
@@ -447,6 +575,97 @@ class LedgerTUI(App[None]):
       return
     self.notify(f"Opgeslagen als {new_id}", title="Toegevoegd", timeout=4)
     self._load_view(focus_id=new_id)
+
+  def action_new_rule(self) -> None:
+    """`r`: the rule form (add-only; rule editing stays CLI). Never
+    stacked on an open dialog."""
+    if isinstance(self.screen, ModalScreen):
+      return
+    self.push_screen(
+      RuleScreen(today=self._today or date.today()),
+      callback=self._on_rule_done,
+    )
+
+  def _on_rule_done(self, description: str | None) -> None:
+    """The rule form closed: a save (a description) → toast (and the
+    day-29..31 hint rides along — add_recurrence prints it on its own
+    invisible console) + the table rebuilds so the PROJECTIE section
+    re-expands with the new rule's instances. None (cancelled or
+    rejected) leaves everything as it was."""
+    if not description:
+      return
+    rules = load_recurrences()
+    saved = next((r for r in rules if r.description == description), None)
+    hint = ""
+    if (
+      saved is not None
+      and saved.day is not None
+      and saved.day > 28
+      and saved.frequency
+      in (
+        "monthly",
+        "yearly",
+      )
+    ):
+      hint = f" · let op: dag {saved.day} bestaat niet in elke maand"
+    self.notify(f"Regel opgeslagen: {description}{hint}", title="Nieuwe regel", timeout=6)
+    self._load_view()
+
+  # --- the `/` filter (Phase C) ------------------------------------------------
+
+  def action_start_filter(self) -> None:
+    """`/`: open the filter input (pre-filled with the active filter);
+    each keystroke re-applies the needle to the held composition
+    (build_view's `filter` semantics — a VIEW aid, balances and
+    positions never move) via the debounced _refilter fast path — the
+    engine walk itself does NOT re-run per keystroke. Esc clears, Enter
+    keeps."""
+    if isinstance(self.screen, ModalScreen):
+      return
+    bar = self.query_one("#filter-bar", _FilterInput)
+    bar.value = self._filter
+    bar.add_class("visible")
+    bar.focus()
+
+  def on_input_changed(self, event: Input.Changed) -> None:
+    """Live filtering: every keystroke re-applies the needle to the
+    held composition (debounced — see _refilter/_refilter_soon), with
+    the cursor re-landed on the previously selected row when it
+    survives. The guard keeps dialog inputs (add/entry/delete have
+    their own Changed handlers) out of the app's rebuild path."""
+    if not (event.input.id == "filter-bar" and event.input.value.strip() != self._filter):
+      return
+    self._filter = event.input.value.strip()
+    selected = self.query_one("#ledger-table", LedgerTable).selected_id()
+    self._refilter_soon(selected)
+
+  def _accept_filter(self) -> None:
+    """Enter in the filter bar: keep the filter (the bar stays visible,
+    an always-on indicator), back to the table; the cursor re-lands on
+    its row when the row survived. The pending debounce is subsumed:
+    Enter applies immediately (it must feel instant)."""
+    bar = self.query_one("#filter-bar", _FilterInput)
+    self._filter = bar.value.strip()
+    self.set_focus(None)
+    if self._filter_timer is not None:
+      self._filter_timer.stop()
+      self._filter_timer = None
+    selected = self.query_one("#ledger-table", LedgerTable).selected_id()
+    self._refilter(selected)
+
+  def _clear_filter(self) -> None:
+    """Esc in the filter bar: clear the filter (unfiltered view) and
+    back to the table. The full _load_view also discards any pending
+    debounce (the composition itself is rebuilt)."""
+    bar = self.query_one("#filter-bar", _FilterInput)
+    bar.remove_class("visible")
+    if self._filter_timer is not None:
+      self._filter_timer.stop()
+      self._filter_timer = None
+    self.set_focus(None)
+    self._filter = ""
+    bar.value = ""  # guard in on_input_changed skips the second rebuild
+    self._load_view()
 
   def _selected_entry(self) -> tuple[str, tuple] | None:
     """The row under the cursor as (id, entry-tuple), None on separators
