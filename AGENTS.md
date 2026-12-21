@@ -74,7 +74,9 @@ tracked files — source, tests, docs, scripts, and commit messages.
   add form, `entry.py` the entry form, `rules.py` the rule form).
   Consumes `ledger_view.build_view` (the composition as data — one
   composition, `list` and TUI both render from it; knobs: `days_back`,
-  `projection_horizon`, `today` for tests, `filter` for the `/` bar).
+  `projection_horizon` (the TUI's rolling 365 days — it crosses the
+  year's end; the walk keeps the footer's year-end checkpoint),
+  `today` for tests, `filter` for the `/` bar).
   The table holds the FULL committed history (build_view's `history`
   list, ascending); initial position: the entry closest to today,
   vertically centered (`_today_anchor_row` + `_position_at` — the same

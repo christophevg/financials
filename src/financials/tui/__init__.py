@@ -81,6 +81,11 @@ from financials.tui.entry import EntryScreen
 from financials.tui.rules import RuleScreen
 
 _DASH = "—"
+_PROJECTION_DAYS = 365  # the TUI's projection: a rolling 12 months from
+# today — it crosses the year's end (a Dec-31 cut left the table ending
+# at the year's last instance). The walk's max() keeps the footer's own
+# year-end checkpoint intact (_projection_walk enforces it).
+
 
 # The filter's live rebuild: the engine work (journal boot, fold-verify,
 # projection walk) runs ONCE — per keystroke only the needle re-applies
@@ -277,8 +282,9 @@ class _FilterInput(Input):
 class LedgerTUI(App[None]):
   """The scrollable ledger (step 1): pinned header, scrollable rows
   filling the terminal height, pinned footer. The table holds the full
-  committed history, then OPEN, then the projection to year end (the
-  footer's own horizon); the initial view is centered on the entry
+  committed history, then OPEN, then the projection through a rolling
+  12 months (the footer keeps its own year-end checkpoint); the initial
+  view is centered on the entry
   closest to today. Enter on an entry row opens the entry form;
   `a` opens the add dialog (which saves and re-lands the cursor on the
   new row)."""
@@ -373,7 +379,7 @@ class LedgerTUI(App[None]):
       days=self._days_back,
       project=0,
       days_back=self._days_back,
-      projection_horizon=date(today.year, 12, 31),
+      projection_horizon=today + timedelta(days=_PROJECTION_DAYS),
       today=today,
       filter=self._filter,
     )

@@ -121,6 +121,41 @@ def test_projection_horizon_extends_the_cut(tmp_path, monkeypatch):
   assert "2026-10-01" in future_dates and "2026-12-01" in future_dates
 
 
+def test_tui_horizon_crosses_the_years_end(tmp_path, monkeypatch):
+  """The TUI's projection_horizon is a rolling 365 days from today: on a
+  late-December `today` a JANUARY instance must render with a real
+  balance — the old date(today.year, 12, 31) wall cut the table at the
+  year's last instance."""
+  journal = _isolated(monkeypatch, tmp_path)
+  cmd_add("2026-12-20", "Salaris", "Inkomsten", 2000.0, journal=journal)
+  save_recurrences(
+    [
+      Recurrence(
+        description="Huur",
+        category="Uitgaven",
+        amount=-550.0,
+        frequency="monthly",
+        day=1,
+        start="2026-01-01",
+      )
+    ]
+  )
+  late_today = date(2026, 12, 30)
+  view = build_view(
+    days=3,
+    project=0,
+    projection_horizon=date(2027, 12, 30),  # = today + 365 days
+    today=late_today,
+  )
+  rows = {(row[0].date, row[0].description): row for row in view.future}
+  jan = rows[("2027-01-01", "Huur")]
+  assert jan[1] is not None  # a real projected checking balance
+  assert jan[1] < 2000.0  # Huur moved it down from the Salaris seed
+  feb = rows[("2027-02-01", "Huur")]
+  assert feb[1] is not None
+  assert feb[1] == round(jan[1] - 550.0, 2)  # the walk continues, same rule
+
+
 # --- the Textual app (pilot) ---------------------------------------------------
 
 
@@ -569,10 +604,12 @@ def test_initial_position_anchored_on_projection(tmp_path, monkeypatch):
       await pilot.pause()  # let the deferred initial-position callback run
       # Rows: 1 history + 2 actuals + 1 OPEN sep + 2 open rows (e9001
       # + the rule's 09-05 instance inside the grace lookback)
-      # + 1 PROJECTIE sep + instances to year end (10-05, 11-05, 12-05)
-      # = 10 rows; the closest-to-TEST_TODAY (09-28) ENTRY is the 09-27
-      # Boodschappen actual (1 day back; no row closer on either side).
-      assert table.row_count == 10
+      # + 1 PROJECTIE sep + instances across the rolling 365-day
+      # horizon (2026-10 … 2027-09, twelve monthly instances)
+      # = 19 rows; the closest-to-TEST_TODAY (09-28) ENTRY is the
+      # 09-27 Boodschappen actual (1 day back; no row closer on
+      # either side).
+      assert table.row_count == 19
       # The cursor row renders Boodschappen (committed rows carry
       # hashed ids — find rows by rendered text, not by row key).
       merged = table.get_row_at(table.cursor_row)[1].plain

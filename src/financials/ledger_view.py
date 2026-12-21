@@ -160,7 +160,7 @@ def _split_open(
 
 
 def _projection_walk(
-  today: date, project: int = 1
+  today: date, project: int = 1, *, horizon: date | None = None
 ) -> tuple[list[tuple[Transaction, float | None, float | None]], Transaction | None]:
   """The projection spine shared by `print_ledger_view` and `open_rows`:
   boot the committed ledger, seed from the anchor's balances, compose the
@@ -189,7 +189,7 @@ def _projection_walk(
     else today - timedelta(days=RULE_LOOKBACK_DAYS)
   )
   year_end = date(today.year, 12, 31)
-  horizon = max(today + timedelta(days=project), year_end)
+  horizon = max(horizon or (today + timedelta(days=project)), year_end)
   # The overlay composes against the FULL committed set (rules supersede
   # per period against real entries) but only committed dated rows.
   projection = _compose_projection(
@@ -596,8 +596,8 @@ def build_view(
   Keyword-only knobs (the `list` renderer never passes them):
   `days_back` extends the actuals window start (`today − days_back` —
   the TUI's 3-day window); `projection_horizon` extends the projection
-  cut (the TUI's year-end horizon — the footer already walks to year
-  end, so extending the projection to it costs nothing).
+  cut (the TUI's rolling 12 months — it crosses the year's end; the
+  footer's year-end checkpoint is guaranteed by the walk's `max()`).
 
   `filter` (grep): case-insensitive substring on description, category
   or id; a VIEW aid only — it limits which rows are shown in both
@@ -628,7 +628,7 @@ def build_view(
         rollup_note=f"Geen groep voor 'g:{gd}'",
       )
     return view
-  walk, anchor = _projection_walk(today, project=project)
+  walk, anchor = _projection_walk(today, project=project, horizon=projection_horizon)
   committed = [row for row in view_rows() if not row.description.startswith(_STRUCTURAL)]
 
   # The projection reaches back past the ledger's anchor (the last
