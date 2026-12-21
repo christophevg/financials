@@ -12,9 +12,11 @@ replacement of the readonly detail dialog), `c` zero-prompt confirms,
 The DataTable clamps at the first/last row by itself (no offset math
 here) and auto-scrolls the viewport when the cursor reaches a screen
 edge. The table holds the FULL committed history above the actuals
-window; the initial view is positioned on the projection: the PROJECTIE
-row at the bottom of the viewport with the 10 rows above it starting at
-the top, so the forecast's near future is what you see first.
+window; the initial view is centered on TODAY: the entry whose date is
+closest to the current date is selected and sits mid-viewport — what
+came before in the upper half, what's coming next in the lower half
+(clamped at the table edges; ties prefer the row dated today or later).
+Every re-landing (post-save, confirm, nudge, add) centers the same way.
 
 Row design: every entry row is TWO lines tall — the Datum column
 holds the date; the merged second column holds the id (line 1, dim)
@@ -69,7 +71,6 @@ from textual.geometry import Size
 from textual.screen import ModalScreen
 from textual.timer import Timer
 from textual.widgets import DataTable, Input, Static
-from textual.widgets._data_table import RowDoesNotExist
 
 from financials.ledger_view import ViewRows, _fmt, build_view, parse_group_filter
 from financials.model import Transaction
@@ -87,12 +88,6 @@ _DASH = "—"
 # coalesces typing bursts so mid-word refill costs stay off the
 # interactive path.
 _FILTER_DEBOUNCE_SECONDS = 0.12
-
-# The initial view: lines above the anchor (PROJECTIE separator) that
-# must be visible from the top of the viewport. Line-based because
-# entry rows are 2 lines tall (10 lines ≈ 5 rows of recent context)
-# and the offset must never cut a row at the viewport top.
-_ANCHOR_CONTEXT_LINES = 10
 
 # Entry provenance for the detail dialog's status line: where the row
 # came from in the view's composition.
@@ -283,8 +278,8 @@ class LedgerTUI(App[None]):
   """The scrollable ledger (step 1): pinned header, scrollable rows
   filling the terminal height, pinned footer. The table holds the full
   committed history, then OPEN, then the projection to year end (the
-  footer's own horizon); the initial view is anchored on the
-  projection's start. Enter on an entry row opens its detail dialog;
+  footer's own horizon); the initial view is centered on the entry
+  closest to today. Enter on an entry row opens the entry form;
   `a` opens the add dialog (which saves and re-lands the cursor on the
   new row)."""
 
@@ -522,25 +517,28 @@ class LedgerTUI(App[None]):
     # position (a terminal resize refits via _on_resize).
     table.call_after_refresh(table.fit_columns)
     if focus_id and focus_id in table.row_ids:
-      # Post-save landing: the cursor onto the new row (the viewport
-      # follows; scroll math stays row-based here).
-      table.call_after_refresh(self._focus_row, table, table.row_ids.index(focus_id))
-    elif any(rid and self._is_group_row(rid) for rid in table.row_ids):
-      # A group view (member view or the selection list): the group rows
-      # are the drill-in targets — land the cursor on the FIRST one.
-      first = next(i for i, rid in enumerate(table.row_ids) if rid and self._is_group_row(rid))
-      table.call_after_refresh(self._focus_row, table, first)
+      # Post-save landing: the cursor onto the (re)landed row, centered
+      # (the same positioning as the initial view — the rebuild wiped
+      # the scroll anyway).
+      table.call_after_refresh(self._position_at, table, table.row_ids.index(focus_id))
     elif view.rollup_note:
-      # Group-member view: land at the TOP (the members start right
-      # under the rollup strip; a projection anchor would scroll them
-      # all the way out).
-      table.call_after_refresh(self._position_at, table, 0)
+      # The group BROWSER (rollup_note is set ONLY behind `g:`: the
+      # member view, the selection list, the miss). The table is group
+      # rows or members — land on the FIRST group row (the selection
+      # list's drill-in targets), else the top (the member view's rows
+      # start right under the rollup strip). A group rollup row in the
+      # PLAIN ledger must NOT trigger this: it is one dated row among
+      # the others, and the today-anchor below decides.
+      first = next(
+        (i for i, rid in enumerate(table.row_ids) if rid and self._is_group_row(rid)),
+        0,
+      )
+      table.call_after_refresh(self._position_at, table, first)
     else:
-      # Initial position: the PROJECTIE row at the bottom of the
-      # viewport with the 10 lines above it starting at the top
-      # (clamped at the table top; no PROJECTIE → the table end). The
-      # cursor sits on that row, so ↓ continues from what you see.
-      anchor = self._initial_anchor_row(table)
+      # Initial position: the entry closest to today, centered —
+      # what came before in the upper half, what's coming next in the
+      # lower half (clamped at the table edges).
+      anchor = self._today_anchor_row(table)
       table.call_after_refresh(self._position_at, table, anchor)
     # Focus returns to the table — UNLESS the filter bar is open or a
     # modal screen owns the focus (a rebuild firing under an open
@@ -551,37 +549,52 @@ class LedgerTUI(App[None]):
     ):
       table.focus()
 
-  @staticmethod
-  def _focus_row(table: LedgerTable, row: int) -> None:
-    """Post-save cursor landing: the cursor on the given row, clamped,
-    viewport following it."""
-    if table.row_count:
-      table.move_cursor(row=max(0, min(row, table.row_count - 1)))
-
-  @staticmethod
-  def _initial_anchor_row(table: LedgerTable) -> int:
-    """The initial-position anchor row: the PROJECTIE separator's index,
-    else the last row (no projection section); 0 on an empty table."""
+  def _today_anchor_row(self, table: LedgerTable) -> int:
+    """The initial-position anchor: the row whose date is closest to
+    today (separators skip — display rows without a position of their
+    own); ties prefer the row dated today or later (today → tomorrow
+    over yesterday → today). Group rollups ARE dated rows in the plain
+    ledger (the collapsed members' rollup date) and participate; the
+    rollup id is `g…` (the g-browser does not use this path — it lands
+    through rollup_note). 0 when no dated row exists at all."""
     if not table.row_count:
       return 0
-    try:
-      return table.get_row_index("sep-projection")
-    except RowDoesNotExist:
-      return table.row_count - 1
+    today = self._today or date.today()
+    best = 0
+    best_key: tuple[int, int] | None = None
+    for index, rid in enumerate(table.row_ids):
+      if not rid or rid.startswith("sep"):
+        continue  # separators: no date of their own
+      entry = self._entries.get(rid)
+      if entry is None:
+        continue
+      row_date = entry[0].date
+      # The view's dates are ISO strings (build_view compares them to a
+      # string cutoff); a raw date object tolerates the other families.
+      anchor_date = date.fromisoformat(row_date) if isinstance(row_date, str) else row_date
+      delta = abs((anchor_date - today).days)
+      # The tie-break: equal distance → the row dated today or later
+      # wins (0 < 1, future-side sorts first).
+      key = (delta, 0 if anchor_date >= today else 1)
+      if best_key is None or key < best_key:
+        best_key = key
+        best = index
+    return best
 
   def _position_at(self, table: LedgerTable, anchor: int) -> None:
-    """Scroll so `anchor` sits in view with `_ANCHOR_CONTEXT_LINES`
-    lines above it, snapped to a row start so no row is cut at the top
-    (clamped at the table top), and move the row cursor onto the
-    anchor."""
+    """Scroll so `anchor` sits vertically CENTERED in the viewport —
+    what came before in the upper half, what follows in the lower half
+    (clamped at the table edges, snapped to a row start so no row is
+    cut at the top) — and move the row cursor onto the anchor."""
     if not table.row_count:
       return
     anchor = max(0, min(anchor, table.row_count - 1))
     # Rows are mixed-height (entries 2 lines, separators 1): the scroll
     # offset is a LINE offset — the lines above the anchor minus the
-    # context we want to keep visible.
+    # half-viewport kept above it.
     anchor_line = sum(self._row_heights[:anchor])
-    top_line = max(0, anchor_line - _ANCHOR_CONTEXT_LINES)
+    viewport = max(0, table.scrollable_content_region.height)
+    top_line = max(0, anchor_line - (viewport - self._row_heights[anchor]) // 2)
     # Snap up to the start line of the row containing top_line so the
     # top row is never cut mid-row (shows that full row, never less).
     start = 0

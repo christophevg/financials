@@ -76,9 +76,11 @@ tracked files — source, tests, docs, scripts, and commit messages.
   composition, `list` and TUI both render from it; knobs: `days_back`,
   `projection_horizon`, `today` for tests, `filter` for the `/` bar).
   The table holds the FULL committed history (build_view's `history`
-  list, ascending); initial position: PROJECTIE separator at the
-  viewport bottom with the 10 rows above it from the top (no
-  projection → last row); cursor rests on the anchor. Keys ↑/↓ j/k,
+  list, ascending); initial position: the entry closest to today,
+  vertically centered (`_today_anchor_row` + `_position_at` — the same
+  centering after every save/confirm/nudge/add re-landing; ties prefer
+  the row dated today-or-later; clamped at the table edges). Keys
+  ↑/↓ j/k,
   PgUp/PgDn, Home/End, q/Esc. Space/Enter on a row opens the
   `EntryScreen` (tui/entry.py — the ONE form for actual/expected/
   rule-instance rows; group rollups refuse; DetailScreen is deleted):

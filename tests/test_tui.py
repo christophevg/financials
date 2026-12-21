@@ -528,9 +528,9 @@ def test_history_scrolls_in_above_the_window(tmp_path, monkeypatch):
 
 
 def test_initial_position_anchored_on_projection(tmp_path, monkeypatch):
-  """On open, the PROJECTIE separator sits at the bottom of the
-  viewport with the 10 rows above it starting at the top; the cursor
-  rests on the PROJECTIE row."""
+  """On open, the cursor rests on the entry closest to today,
+  vertically centered: rows dated before it in the upper half, the
+  coming rows in the lower half (clamped at the table top this early)."""
   journal = _isolated(monkeypatch, tmp_path)
   # Older history (3 rows) + actuals (2 rows) + an expected entry (the
   # OPEN section) + a monthly rule (the PROJECTIE section).
@@ -570,15 +570,109 @@ def test_initial_position_anchored_on_projection(tmp_path, monkeypatch):
       # Rows: 1 history + 2 actuals + 1 OPEN sep + 2 open rows (e9001
       # + the rule's 09-05 instance inside the grace lookback)
       # + 1 PROJECTIE sep + instances to year end (10-05, 11-05, 12-05)
-      # = 10 rows; the separator (index 7) is the anchor.
+      # = 10 rows; the closest-to-TEST_TODAY (09-28) ENTRY is the 09-27
+      # Boodschappen actual (1 day back; no row closer on either side).
       assert table.row_count == 10
-      # The anchor: the PROJECTIE separator's row index.
-      assert table.cursor_row == table.get_row_index("sep-projection")
-      assert table.get_row_at(table.cursor_row)[1].plain == "PROJECTIE"
-      # Line-based positioning: 11 lines above the anchor (2-line
-      # rows), minus the 10-line context → top_line 1, snapped to a
-      # row start → 0 (row 0 spans lines 0-1).
-      assert table.scroll_y == 0.0
+      # The cursor row renders Boodschappen (committed rows carry
+      # hashed ids — find rows by rendered text, not by row key).
+      merged = table.get_row_at(table.cursor_row)[1].plain
+      assert merged.splitlines()[-1] == "Boodschappen / Uitgaven"
+      anchor = table.cursor_row
+      # Centering: the anchor's view top minus half-viewport lines,
+      # snapped to a row start — row 0 starts at line 0.
+      anchor_line = anchor * 2  # no separators above the anchor: 2-line rows
+      top_line = max(0, anchor_line - (table.scrollable_content_region.height - 2) // 2)
+      start = 0
+      for height in (2,) * anchor:
+        if start + height > top_line:
+          break
+        start += height
+      assert table.scroll_y == start
+      assert table.scroll_y <= anchor_line  # the anchor is on screen
+
+  asyncio.run(scenario())
+
+
+def test_initial_position_tie_prefers_today_or_later(tmp_path, monkeypatch):
+  """A row dated exactly today outranks its neighbours; with no row ON
+  today, the future-side row wins the equal-distance tie."""
+  journal = _isolated(monkeypatch, tmp_path)
+  cmd_add("2026-09-25", "Huur", "Uitgaven", -550.0, journal=journal)
+  cmd_add("2026-09-26", "Gisteren", "Uitgaven", -5.0, journal=journal)
+  save_recurrences(
+    [
+      Recurrence(
+        description="Sport",
+        category="Uitgaven",
+        amount=-30.0,
+        frequency="weekly",
+        day=TEST_TODAY.isoweekday(),
+        start="2026-09-28",
+      )
+    ]
+  )
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      table = app.query_one("#ledger-table")
+      await pilot.pause()
+      # Gisteren is 2 days back; the rule's first instance is ON
+      # TEST_TODAY — distance 0 beats the 2-day-back row outright
+      # (line 2 of the merged column is "description / category").
+      assert table.get_row_at(table.cursor_row)[1].plain.splitlines()[-1].startswith("Sport")
+
+  asyncio.run(scenario())
+
+
+def test_initial_position_on_a_ledger_with_group_rollup(tmp_path, monkeypatch):
+  """The owner's live case: an UNCOMMITTED group collapses into ONE
+  📁 rollup row in the PLAIN ledger (id g####, dated after today). That
+  row must NOT hijack the landing (the old any-group-row branch did)
+  and must COUNT as a dated candidate: the anchor is the nearest row —
+  the 09-30 instance (delta 2) beats the rollup on 10-01 (delta 3) and
+  the 09-20 Salaris (delta 8)."""
+  from financials.groups import add_member, create_group
+  from financials.recurrences import instance_id
+
+  journal = _isolated(monkeypatch, tmp_path)
+  cmd_add("2026-09-20", "Salaris", "Inkomsten", 2000.0, journal=journal)
+  card = Recurrence(
+    description="Card",
+    category="Uitgaven",
+    amount=-40.0,
+    frequency="monthly",
+    day=1,
+    start="2026-01-01",
+  )
+  sub = Recurrence(
+    description="Abonnement",
+    category="Vast",
+    amount=-9.99,
+    frequency="monthly",
+    day=30,
+    start="2026-01-30",
+  )
+  save_recurrences([card, sub])
+  card_oct = instance_id(card, date(2026, 10, 1))
+  create_group("Mastercard october")
+  add_member("g0001", card_oct)  # collapses into the rollup
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      table = app.query_one("#ledger-table")
+      await pilot.pause()
+      # The rollup renders in the plain ledger (no g-needle active)…
+      assert app._filter == ""
+      assert any(
+        rid and table.get_row_at(i)[1].plain.splitlines()[-1].startswith("📁")
+        for i, rid in enumerate(table.row_ids)
+      )
+      # …but the anchor is the NEAREST dated row: the 09-30
+      # Abonnement instance (delta 2 < rollup's 3 < Salaris' 8).
+      merged = table.get_row_at(table.cursor_row)[1].plain.splitlines()[-1]
+      assert merged.startswith("Abonnement")
 
   asyncio.run(scenario())
 

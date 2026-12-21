@@ -14,8 +14,10 @@ from __future__ import annotations
 import asyncio
 from datetime import date
 
+from financials.commands import cmd_add
 from financials.journal import load_ledger
 from financials.model import STATUS_EXPECTED, Transaction, load_expected, save_expected
+from financials.recurrences import Recurrence, save_recurrences
 from financials.tui.entry import EntryScreen, parse_date_input
 from test_tui import (
   TEST_TODAY,
@@ -273,5 +275,83 @@ def test_date_shorthand_resolves_in_the_walk(tmp_path, monkeypatch):
       dialog._fields["entry-date"].value = "."
       await pilot.press("enter")  # resolves + advances
       assert dialog._fields["entry-date"].value == TEST_TODAY.isoformat()
+
+  asyncio.run(scenario())
+
+
+def test_saved_edit_relands_centered_on_the_edited_row(tmp_path, monkeypatch):
+  """After a real edit the cursor re-lands on the edited row AND the
+  row is vertically centered: enough rows in the seed that the viewport
+  shows rows above AND below the edited one."""
+  journal = _isolated(monkeypatch, tmp_path)
+  _categories(monkeypatch, tmp_path)
+  # Enough rows ABOVE the edit target that centering must actually
+  # scroll, plus an expected entry + a rule so OPEN/PROJECTIE rows sit
+  # BELOW it (a last-row anchor can never center — it clamps).
+  cmd_add("2026-08-15", "Oud", "Uitgaven", -10.0, journal=journal)
+  cmd_add("2026-08-16", "Oud twee", "Uitgaven", -11.0, journal=journal)
+  cmd_add("2026-08-17", "Oud drie", "Uitgaven", -12.0, journal=journal)
+  cmd_add("2026-08-18", "Oud vier", "Uitgaven", -13.0, journal=journal)
+  cmd_add("2026-08-19", "Oud vijf", "Uitgaven", -14.0, journal=journal)
+  cmd_add("2026-08-20", "Oud zes", "Uitgaven", -15.0, journal=journal)
+  cmd_add("2026-09-25", "Reparatie", "Uitgaven", -40.0, journal=journal)
+  _seed(journal)  # Huur 09-26 + Boodschappen 09-27 (the edit target)
+  save_expected(
+    [
+      Transaction(
+        id="e9001",
+        date="2026-09-28",
+        description="Cadeau",
+        category="Uitgaven",
+        amount_eur=-25.0,
+        status=STATUS_EXPECTED,
+      )
+    ]
+  )
+  save_recurrences(
+    [
+      Recurrence(
+        description="Sport",
+        category="Uitgaven",
+        amount=-30.0,
+        frequency="monthly",
+        day=5,
+        start="2026-01-01",
+      )
+    ]
+  )
+
+  async def scenario() -> None:
+    app = LedgerTUI(days_back=3, today=TEST_TODAY)
+    async with app.run_test() as pilot:
+      table = app.query_one("#ledger-table")
+      await pilot.pause()
+      _cursor_on(app, "Boodschappen")
+      await pilot.press("enter")
+      await pilot.pause()
+      dialog = app.screen
+      assert isinstance(dialog, EntryScreen)
+      dialog._fields["entry-description"].value = "Boodschappen edit"
+      await pilot.press("enter")  # nothing focused → submit as-is
+      await pilot.pause()
+      # The save: the cursor is back on the edited row (ids are
+      # content hashes — find the row by its rendered line 2).
+      merged = table.get_row_at(table.cursor_row)[1].plain
+      assert merged.splitlines()[-1] == "Boodschappen edit / Uitgaven"
+      edited = table.cursor_row
+      assert not isinstance(app.screen, EntryScreen)
+      # Centered: rows visible above AND below the edited row. The
+      # scroll offset is a line offset in the mixed-height table; with
+      # only entry rows (2 lines each) the math is direct.
+      viewport = table.scrollable_content_region.height
+      edited_line = edited * 2
+      top_line = max(0, edited_line - (viewport - 2) // 2)
+      expected_start = 0
+      for height in (2,) * edited:
+        if expected_start + height > top_line:
+          break
+        expected_start += height
+      assert table.scroll_y == expected_start
+      assert table.scroll_y < edited_line  # rows above stay visible
 
   asyncio.run(scenario())
