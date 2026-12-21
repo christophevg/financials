@@ -18,16 +18,15 @@ came before in the upper half, what's coming next in the lower half
 (clamped at the table edges; ties prefer the row dated today or later).
 Every re-landing (post-save, confirm, nudge, add) centers the same way.
 
-Row design: every entry row is TWO lines tall — the Datum column
-holds the date; the merged second column holds the id (line 1, dim)
-and "description / category" (line 2); the amount and the two
-balances are their own single-line columns. Section separators stay
-one line (label in the merged column). The merged column FILLS: the
-other columns stay content-sized and it takes every remaining cell
-(fit_columns — DataTable has no flex columns), so the numbers end
-flush at the right edge. Rows are mixed-height (add_row height=2);
-only the initial-position scroll math needs line offsets — cursor,
-keys and dialogs stay row-based.
+Row design: every entry row is ONE line tall — the Datum column
+holds the date; the merged second column holds "description /
+category" (the entry id is the row key — the address the entry form
+and other actions dispatch on — but is NOT shown; dialogs carry it);
+the amount and the two balances are their own columns. Section
+separators stay one line (label in the merged column). The merged
+column FILLS: the other columns stay content-sized and it takes every
+remaining cell (fit_columns — DataTable has no flex columns), so the
+numbers end flush at the right edge.
 
 The entry form (space/enter on a row): the ONE form for
 actual/expected/rule-instance rows (group rollups refuse). It opens
@@ -345,9 +344,6 @@ class LedgerTUI(App[None]):
     self._entries: dict[str, tuple] = {}
     self._filter: str = ""  # "" when unfiltered (build_view's `filter`)
     self._filter_timer: Timer | None = None  # the live-rebuild debounce
-    # Line heights per table row (entries 2, separators 1) — the
-    # line-based scroll math in _position_at.
-    self._row_heights: list[int] = []
 
   def compose(self) -> ComposeResult:
     yield Static("", id="kasboek-header")
@@ -458,7 +454,6 @@ class LedgerTUI(App[None]):
     table.clear()  # a post-save rebuild must not duplicate rows
     table.row_ids = []  # clear() doesn't touch the parallel id list
     self._entries = {}
-    self._row_heights = []
 
     # History-band rollups come pre-merged into view.history by
     # build_view (in-window rollups are seated in view.actuals).
@@ -590,25 +585,16 @@ class LedgerTUI(App[None]):
   def _position_at(self, table: LedgerTable, anchor: int) -> None:
     """Scroll so `anchor` sits vertically CENTERED in the viewport —
     what came before in the upper half, what follows in the lower half
-    (clamped at the table edges, snapped to a row start so no row is
-    cut at the top) — and move the row cursor onto the anchor."""
+    (clamped at the table edges) — and move the row cursor onto the
+    anchor."""
     if not table.row_count:
       return
     anchor = max(0, min(anchor, table.row_count - 1))
-    # Rows are mixed-height (entries 2 lines, separators 1): the scroll
-    # offset is a LINE offset — the lines above the anchor minus the
-    # half-viewport kept above it.
-    anchor_line = sum(self._row_heights[:anchor])
+    # Every row is ONE line: the scroll offset is simply the anchor
+    # index minus the half-viewport kept above it.
     viewport = max(0, table.scrollable_content_region.height)
-    top_line = max(0, anchor_line - (viewport - self._row_heights[anchor]) // 2)
-    # Snap up to the start line of the row containing top_line so the
-    # top row is never cut mid-row (shows that full row, never less).
-    start = 0
-    for height in self._row_heights:
-      if start + height > top_line:
-        break
-      start += height
-    table.scroll_to(x=0, y=start, animate=False)
+    top = max(0, anchor - (viewport - 1) // 2)
+    table.scroll_to(x=0, y=top, animate=False)
     table.move_cursor(row=anchor, scroll=False)
 
   def action_add(self) -> None:
@@ -922,18 +908,15 @@ class LedgerTUI(App[None]):
     style: str,
     kind: str,
   ) -> None:
-    """One entry → one TWO-line row: the Datum column plus a merged
-    second column (id on line 1, dim; "description / category" on
-    line 2); the amount and the two balances are their own single-line
-    columns. The row key is the entry id (the address step 2 uses);
-    _entries maps it to (entry, checking, savings, kind) for the
-    detail dialog."""
+    """One entry → one ONE-line row: the Datum column plus a merged
+    second column ("description / category"); the amount and the two
+    balances are their own single-line columns. The row key is the
+    entry id (the address the entry form dispatches on; the id is not
+    SHOWN — dialogs carry it); _entries maps it to (entry, checking,
+    savings, kind) for the detail dialog."""
     t, checking, savings = _row_of(row)
     base = style or ""
-    merged = Text(style=base)
-    if t.id:
-      merged.append(t.id, style="dim")
-    merged.append(f"\n{t.description}")
+    merged = Text(t.description, style=base)
     if t.category:
       merged.append(f" / {t.category}")
     table.add_row(
@@ -943,10 +926,8 @@ class LedgerTUI(App[None]):
       _balance_text(checking, base),
       _balance_text(savings, base),
       key=t.id or None,
-      height=2,
     )
     table.row_ids.append(t.id or None)
-    self._row_heights.append(2)
     if t.id:
       self._entries[t.id] = (t, checking, savings, kind)
 
@@ -955,7 +936,6 @@ class LedgerTUI(App[None]):
     entry — row_ids keeps None for it."""
     table.add_row("", Text(label, style="bold"), key=key)
     table.row_ids.append(None)
-    self._row_heights.append(1)
 
 
 def run_tui(days_back: int = 3) -> None:

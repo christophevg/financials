@@ -335,23 +335,16 @@ def test_saved_edit_relands_centered_on_the_edited_row(tmp_path, monkeypatch):
       await pilot.press("enter")  # nothing focused → submit as-is
       await pilot.pause()
       # The save: the cursor is back on the edited row (ids are
-      # content hashes — find the row by its rendered line 2).
+      # content hashes — find the row by its rendered merged text).
       merged = table.get_row_at(table.cursor_row)[1].plain
-      assert merged.splitlines()[-1] == "Boodschappen edit / Uitgaven"
+      assert merged == "Boodschappen edit / Uitgaven"
       edited = table.cursor_row
       assert not isinstance(app.screen, EntryScreen)
-      # Centered: rows visible above AND below the edited row. The
-      # scroll offset is a line offset in the mixed-height table; with
-      # only entry rows (2 lines each) the math is direct.
+      # Centered: rows visible above AND below the edited row. One row
+      # = one line now, so the math is row-index direct.
       viewport = table.scrollable_content_region.height
-      edited_line = edited * 2
-      top_line = max(0, edited_line - (viewport - 2) // 2)
-      expected_start = 0
-      for height in (2,) * edited:
-        if expected_start + height > top_line:
-          break
-        expected_start += height
-      assert table.scroll_y == expected_start
-      assert table.scroll_y < edited_line  # rows above stay visible
+      top = max(0, edited - (viewport - 1) // 2)
+      assert table.scroll_y == top
+      assert table.scroll_y < edited  # rows above stay visible
 
   asyncio.run(scenario())

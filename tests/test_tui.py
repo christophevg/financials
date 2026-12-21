@@ -613,19 +613,13 @@ def test_initial_position_anchored_on_projection(tmp_path, monkeypatch):
       # The cursor row renders Boodschappen (committed rows carry
       # hashed ids — find rows by rendered text, not by row key).
       merged = table.get_row_at(table.cursor_row)[1].plain
-      assert merged.splitlines()[-1] == "Boodschappen / Uitgaven"
+      assert merged == "Boodschappen / Uitgaven"
       anchor = table.cursor_row
-      # Centering: the anchor's view top minus half-viewport lines,
-      # snapped to a row start — row 0 starts at line 0.
-      anchor_line = anchor * 2  # no separators above the anchor: 2-line rows
-      top_line = max(0, anchor_line - (table.scrollable_content_region.height - 2) // 2)
-      start = 0
-      for height in (2,) * anchor:
-        if start + height > top_line:
-          break
-        start += height
-      assert table.scroll_y == start
-      assert table.scroll_y <= anchor_line  # the anchor is on screen
+      # Centering: the anchor's row index minus half-viewport rows —
+      # one row = one line now.
+      top = max(0, anchor - (table.scrollable_content_region.height - 1) // 2)
+      assert table.scroll_y == top
+      assert table.scroll_y <= anchor  # the anchor is on screen
 
   asyncio.run(scenario())
 
@@ -655,9 +649,8 @@ def test_initial_position_tie_prefers_today_or_later(tmp_path, monkeypatch):
       table = app.query_one("#ledger-table")
       await pilot.pause()
       # Gisteren is 2 days back; the rule's first instance is ON
-      # TEST_TODAY — distance 0 beats the 2-day-back row outright
-      # (line 2 of the merged column is "description / category").
-      assert table.get_row_at(table.cursor_row)[1].plain.splitlines()[-1].startswith("Sport")
+      # TEST_TODAY — distance 0 beats the 2-day-back row outright.
+      assert table.get_row_at(table.cursor_row)[1].plain.startswith("Sport")
 
   asyncio.run(scenario())
 
@@ -703,12 +696,12 @@ def test_initial_position_on_a_ledger_with_group_rollup(tmp_path, monkeypatch):
       # The rollup renders in the plain ledger (no g-needle active)…
       assert app._filter == ""
       assert any(
-        rid and table.get_row_at(i)[1].plain.splitlines()[-1].startswith("📁")
+        rid and table.get_row_at(i)[1].plain.startswith("📁")
         for i, rid in enumerate(table.row_ids)
       )
       # …but the anchor is the NEAREST dated row: the 09-30
       # Abonnement instance (delta 2 < rollup's 3 < Salaris' 8).
-      merged = table.get_row_at(table.cursor_row)[1].plain.splitlines()[-1]
+      merged = table.get_row_at(table.cursor_row)[1].plain
       assert merged.startswith("Abonnement")
 
   asyncio.run(scenario())
@@ -785,14 +778,14 @@ from financials.tui import DeleteModal  # noqa: E402
 
 def _cursor_on(app, description: str) -> str:
   """Move the row cursor onto the row whose merged column starts with the
-  description (line 2 of the row = description/category); returns the
+  description (the merged cell = description/category); returns the
   row's id. get_row takes a row KEY (not an index) — get_row_at(i)."""
   table = app.query_one("#ledger-table")
   for index, entry_id in enumerate(table.row_ids):
     if entry_id is None:
       continue
     text = table.get_row_at(index)[1].plain
-    if text.splitlines()[-1].startswith(description):
+    if text.startswith(description):
       table.move_cursor(row=index, scroll=False)
       return entry_id
   raise AssertionError(f"rij niet gevonden: {description}")
