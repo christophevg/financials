@@ -305,6 +305,39 @@ def add_member(group_id: str, *member_ids: str) -> int:
   return 0
 
 
+def create_group_with_members(
+  member_ids: list[str],
+  label: str | None = None,
+  date_text: str = "",
+  category: str = "",
+  note: str = "",
+) -> tuple[int, str]:
+  """Create a group pre-filled with members — the TUI's group-from-
+  selection core (cmd_create's interactive label asking stays where it
+  is; the TUI prompt natively). All-or-nothing like add_member: one
+  unknowable id → the group is NOT created (groups.json untouched) and
+  the return is (2, reason). Already-grouped ids are fine (a row can
+  live in several rollups). Returns (rc, new_group_id_or_reason)."""
+  clean_label = (label or "").strip()
+  if not clean_label:
+    return 2, "De groep heeft een naam nodig."
+  unknown = [m for m in member_ids if resolve_member(m) is None]
+  if unknown:
+    return 2, "Onbekende id's (niets aangemaakt): " + ", ".join(unknown)
+  groups = load_groups()
+  group = Group(
+    id=_next_id(groups),
+    label=clean_label,
+    date=date_text.strip(),
+    category=category.strip(),
+    note=note.strip(),
+    members=list(member_ids),
+  )
+  groups.append(group)
+  save_groups(groups)
+  return 0, group.id
+
+
 def remove_member(group_id: str, *member_ids: str) -> int:
   """Remove rows from a group's membership: un-group only, the rows
   themselves survive in their own stores. Idempotent on non-members."""

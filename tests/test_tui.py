@@ -696,8 +696,7 @@ def test_initial_position_on_a_ledger_with_group_rollup(tmp_path, monkeypatch):
       # The rollup renders in the plain ledger (no g-needle active)…
       assert app._filter == ""
       assert any(
-        rid and table.get_row_at(i)[1].plain.startswith("📁")
-        for i, rid in enumerate(table.row_ids)
+        rid and table.get_row_at(i)[1].plain.startswith("📁") for i, rid in enumerate(table.row_ids)
       )
       # …but the anchor is the NEAREST dated row: the 09-30
       # Abonnement instance (delta 2 < rollup's 3 < Salaris' 8).

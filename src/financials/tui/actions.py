@@ -109,6 +109,28 @@ def _rollup_of_group(group) -> Transaction:
   return group_rollup(group, members)
 
 
+def create_group_from_selection(
+  member_ids: list[str],
+  label: str,
+  *,
+  date_text: str = "",
+  category: str = "",
+  note: str = "",
+) -> str:
+  """Create a group from the TUI's selection — ActionError on refusal
+  (empty label or unknown member ids; the screen renders the reason
+  inline like its other validation), the new g#### id on success. The
+  rules are groups.create_group_with_members."""
+  from financials.groups import create_group_with_members
+
+  rc, result = create_group_with_members(
+    member_ids, label, date_text=date_text, category=category, note=note
+  )
+  if rc != 0:
+    raise ActionError(result)
+  return result
+
+
 # --- confirm -----------------------------------------------------------------
 
 
