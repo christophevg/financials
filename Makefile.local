@@ -1,2 +1,0 @@
-YOKER_FROM=../yoker
-UV_ARGS += --with-editable ../c4

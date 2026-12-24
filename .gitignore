@@ -5,6 +5,7 @@ __pycache__/
 dist/
 *.egg-info/
 local/
+*.local
 
 # transient session state
 SESSION.md
