@@ -71,6 +71,26 @@ def save_groups(groups: list[Group], path: Path | None = None) -> None:
     fh.write("\n")
 
 
+def repoint_member(entry_id: str, new_id: str, path: Path | None = None) -> int:
+  """Re-point a member id across ALL groups (the edit paths' follow-up to
+  commits that re-mint ids — the confirm paths only re-point the
+  confirming group today). Member ids are addresses: an edited rule or an
+  excepted occurrence retires the r:-id/e#### the group holds. Returns
+  the number of groups changed (0 when no group holds the old id) —
+  callers surface that as 'no group needed the re-point', not a failure.
+  One load/save cycle; pass `path` only in tests."""
+  changed = 0
+  groups = load_groups(path)
+  for group in groups:
+    if entry_id not in group.members:
+      continue
+    group.members = [new_id if m == entry_id else m for m in group.members]
+    changed += 1
+  if changed:
+    save_groups(groups, path)
+  return changed
+
+
 def _next_id(groups: list[Group]) -> str:
   highest = 0
   for group in groups:

@@ -1076,6 +1076,91 @@ def test_edit_occurrence_choice_1_edits_the_rule(monkeypatch):
   assert rules[0].exceptions == []  # no exception recorded on the rule path
 
 
+# --- the future-instance edit cores (the TUI modal shares these) ---------
+
+
+def test_apply_rule_fields_updates_the_rule_and_re_mints_the_id():
+  from financials.recurrences import instance_id
+
+  recurrence_cli.add_recurrence(
+    description="Huur", category="Wonen", amount=-800.0, frequency="monthly", day=1
+  )
+  rule = load_recurrences()[0]
+  occurrence = date(2026, 10, 1)
+  rc, new_id, remaps = recurrence_cli.apply_rule_fields(
+    rule, occurrence, "Huur verhoogd", "Wonen", -900.0
+  )
+  assert rc == 0
+  rules = load_recurrences()
+  assert len(rules) == 1
+  assert rules[0].description == "Huur verhoogd"
+  assert rules[0].amount == -900.0
+  # the returned id is the EDITED rule's new instance id for this date:
+  # the content-hash id re-minted, and the group re-point needs it
+  assert new_id == instance_id(rules[0], occurrence)
+  assert new_id != instance_id(rule, occurrence)
+  # the remaps pair EVERY projected occurrence's (old, new) id — the
+  # owner's doubling fix: siblings re-point too, not just the edited one.
+  # The window spans all upcoming occurrences (membership, not count).
+  old_oct = instance_id(rule, occurrence)
+  old_nov = instance_id(rule, date(2026, 11, 1))
+  new_nov = instance_id(rules[0], date(2026, 11, 1))
+  assert len(remaps) >= 2
+  assert (old_oct, new_id) in remaps
+  assert (old_nov, new_nov) in remaps
+  assert all(old != new for old, new in remaps)
+  assert rules[0].exceptions == []  # the rule path records no exception
+
+
+def test_apply_rule_fields_unknown_rule_is_a_noop_2():
+  ghost = Recurrence(
+    description="Verdwenen", category="Wonen", amount=-1.0, frequency="monthly", day=1
+  )
+  rc, new_id, remaps = recurrence_cli.apply_rule_fields(
+    ghost, date(2026, 10, 1), "X", "Wonen", -2.0
+  )
+  assert rc == 2
+  assert new_id is None
+  assert remaps == []
+
+
+def test_except_occurrence_creates_the_expected_row_and_the_exemption(monkeypatch):
+  from financials.expected import load_expected
+
+  recurrence_cli.add_recurrence(
+    description="Huur", category="Wonen", amount=-800.0, frequency="monthly", day=1
+  )
+  rule = load_recurrences()[0]
+  occurrence = date(2026, 10, 1)
+  _pin_expected_today(monkeypatch)  # add_expected's gate: 2026-10-01 stays future
+  new_id = recurrence_cli.except_occurrence(
+    rule, occurrence, "2026-10-05", "Huur verplaatst", "Wonen", -700.0
+  )
+  expected_rows = load_expected()
+  assert len(expected_rows) == 1
+  assert expected_rows[0].date == "2026-10-05"
+  assert expected_rows[0].description == "Huur verplaatst"
+  assert expected_rows[0].amount_eur == -700.0
+  # the instance is exempted by its ORIGINAL date, not the moved one
+  assert load_recurrences()[0].exceptions == ["2026-10-01"]
+  assert new_id is not None
+  assert new_id == expected_rows[0].id
+
+
+def test_except_occurrence_refused_expected_returns_none(monkeypatch):
+  recurrence_cli.add_recurrence(
+    description="Huur", category="Wonen", amount=-800.0, frequency="monthly", day=1
+  )
+  rule = load_recurrences()[0]
+  # NO clock pin: the real today has passed 2026-10-01, so add_expected
+  # refuses the (now-past) date — the core must return None, not crash.
+  new_id = recurrence_cli.except_occurrence(
+    rule, date(2026, 10, 1), "2026-10-01", "Huur", "Wonen", -800.0
+  )
+  assert new_id is None
+  assert load_recurrences()[0].exceptions == []
+
+
 # --- delete-wired suppression (delete <r-id> -> exceptions) ---------------
 
 

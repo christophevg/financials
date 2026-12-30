@@ -48,6 +48,7 @@ from textual.widgets import Input, Static
 from financials.config import approved_categories
 from financials.entry import _validate_amount
 from financials.model import STATUS_EXPECTED, Transaction
+from financials.recurrences import Recurrence
 
 _FIELD_ORDER = ["entry-date", "entry-description", "entry-category", "entry-amount"]
 
@@ -62,6 +63,108 @@ _ABORT = "q"  # a bare 'q' submitted in a field cancels (CLI parity, add.py)
 
 _MODE_EDIT = "edit"
 _MODE_CONFIRM = "confirm"
+
+
+class FutureInstanceChoice(ModalScreen[str | None]):
+  """The future rule instance's choice (CLI parity with edit <r-id>'s
+  future menu): "1" = de regel wijzigen (the form's desc/cat/amount),
+  "2" = alleen deze instantie (expected exception), esc = annuleren —
+  the entry dialog stays open with all values intact. No autofocus: the
+  choice is a keypress, matching the CLI's bare-Enter = cancel default."""
+
+  BINDINGS = [
+    Binding("1", "apply_rule", "De regel", show=False),
+    Binding("2", "except_instance", "Alleen deze instantie", show=False),
+    Binding("escape", "cancel", "Annuleren", show=False),
+  ]
+
+  AUTO_FOCUS = ""  # "" = match nothing → open with nothing focused (the entry.py trap)
+
+  DEFAULT_CSS = """
+  FutureInstanceChoice {
+    align: center middle;
+  }
+  #future-choice-dialog {
+    width: 72;
+    height: auto;
+    border: round $warning;
+    background: white;
+    padding: 1 2;
+  }
+  #future-choice-title {
+    text-style: bold;
+    color: $warning;
+    margin-bottom: 1;
+  }
+  #future-choice-body {
+    margin-bottom: 1;
+  }
+  #future-choice-values {
+    margin-bottom: 1;
+  }
+  """
+
+  def __init__(
+    self,
+    rule_description: str,
+    occurrence_date: date,
+    iso_date: str,
+    description: str,
+    category: str,
+    amount: float,
+    *,
+    changed_only_date: bool,
+  ) -> None:
+    super().__init__()
+    self._rule_description = rule_description
+    self._occurrence_date = occurrence_date
+    self._iso_date = iso_date
+    self._description = description
+    self._category = category
+    self._amount = amount
+    self._changed_only_date = changed_only_date
+
+  def compose(self) -> ComposeResult:
+    with Container(id="future-choice-dialog"):
+      yield Static("Toekomstige instantie van een regel", id="future-choice-title")
+      yield Static(
+        escape(self._rule_description)
+        + " — instantie "
+        + escape(self._occurrence_date.isoformat()),
+        id="future-choice-body",
+      )
+      yield Static(
+        "bewerkte waarden: "
+        + "  ".join(
+          [
+            escape(self._iso_date),
+            escape(self._description),
+            escape(self._category),
+            f"{self._amount:+,.2f}",
+          ]
+        ),
+        id="future-choice-values",
+      )
+      yield Static(
+        "1: de regel wijzigen   2: alleen deze instantie   esc: annuleren",
+        id="future-choice-hint",
+      )
+
+  def action_apply_rule(self) -> None:
+    if self._changed_only_date:
+      # A date-only edit carries nothing the rule can take: no-op back to
+      # the form (the dialog stays open, error text explains) — the
+      # caller's callback receives a sentinel it refuses (the CLI parity:
+      # choice "1" on an unchanged rule body is a no-op, not a switch).
+      self.dismiss("1:date-only")
+      return
+    self.dismiss("1")
+
+  def action_except_instance(self) -> None:
+    self.dismiss("2")
+
+  def action_cancel(self) -> None:
+    self.dismiss(None)
 
 
 class _Field(Input):
@@ -464,11 +567,40 @@ class EntryScreen(ModalScreen[str | None]):
     |Δdate| ≤ DAY_WINDOW — supersedes the instance, a drifted one is
     recorded as an exception so it leaves OPEN); landed expected rows
     through _commit_expected. A confirmed date ahead of today is
-    refused (an actual never lies ahead — the CLI's own gate, mirrored
-    here before the core runs)."""
+    refused for landed rows (an actual never lies ahead — the CLI's own
+    gate, mirrored here) but a FUTURE rule instance gets the CLI parity
+    modal: "de regel" or "alleen deze instantie" (the instance is
+    virtual — confirming it as an actual ahead of today is exactly the
+    nonsense the gate guards against, while editing the rule or excepting
+    the occurrence is well-defined for every future date)."""
     t = self._t
     if iso_date > self._today.isoformat():
-      self._error("bevestigen met een toekomstige datum kan niet")
+      if self._is_rule:
+        from financials.recurrence_cli import _find_instance
+
+        hit = _find_instance(t.id)
+        if hit is None:
+          self._error(f"Onbekende instantie: {t.id}")
+          return
+        rule_hit, occurrence_date = hit
+        self.app.push_screen(
+          FutureInstanceChoice(
+            rule_hit.description,
+            occurrence_date,
+            iso_date,
+            description,
+            category,
+            amount,
+            changed_only_date=self._only_date_changed(
+              iso_date, description, category, amount
+            ),
+          ),
+          callback=lambda choice: self._future_instance_save(
+            choice, t, rule_hit, occurrence_date, iso_date, description, category, amount
+          ),
+        )
+        return
+      self._error("bevestigen met een toekomstige datum kan niet — wijzig de rij via enter/space")
       self._fields["entry-date"].focus()
       return
 
@@ -509,3 +641,87 @@ class EntryScreen(ModalScreen[str | None]):
       self._error("Niet bevestigd: de boeking kon niet worden toegepast.")
       return
     self.dismiss(entry.id or t.id)
+
+  def _only_date_changed(
+    self, iso_date: str, description: str, category: str, amount: float
+  ) -> bool:
+    """The form's desc/cat/amount all match the prefill and only the date
+    moved (the "de regel" choice's no-op gate — a rule edit carries no
+    date, so a date-only change has nothing to apply)."""
+    t = self._t
+    amount_text = f"{amount:.2f}"
+    prefill_text = f"{t.amount_eur:.2f}" if t.amount_eur is not None else ""
+    return (
+      description == t.description
+      and category == (t.category or "")
+      and amount_text == prefill_text
+      and iso_date != t.date
+    )
+
+  def _future_instance_save(
+    self,
+    choice: str | None,
+    t: Transaction,
+    rule_hit: Recurrence,
+    occurrence_date: date,
+    iso_date: str,
+    description: str,
+    category: str,
+    amount: float,
+  ) -> None:
+    """The modal's verdict: "1" edits the RULE (the form's
+    desc/cat/amount; a date-only edit is a no-op note), "2" excepts THIS
+    occurrence (expected row + the instance date exempted), Esc/None
+    leaves everything open. Either applied path re-points the retired
+    r:-id across all groups, dismisses this screen with the new id
+    (cursor re-lands on it) or with None."""
+    if choice == "1:date-only":
+      # The modal refused a date-only "de regel": no-op with the
+      # explanation inline, the dialog stays open (the walk's values are
+      # intact and a different choice / further edits remain possible).
+      self._error(
+        "alleen de datum is gewijzigd — een regel kent geen datum; "
+        "pas omschrijving/categorie/bedrag aan of kies alleen-deze-instantie"
+      )
+      return
+    if choice == "1":
+      if self._only_date_changed(iso_date, description, category, amount):
+        self._error(
+          "alleen de datum is gewijzigd — een regel kent geen datum; "
+          "pas omschrijving/categorie/bedrag aan of kies alleen-deze-instantie"
+        )
+        return
+      from financials.groups import repoint_member
+      from financials.recurrence_cli import apply_rule_fields
+
+      rc, new_id, remaps = apply_rule_fields(
+        rule_hit, occurrence_date, description, category, amount
+      )
+      if rc != 0:
+        self._error("Niet gewijzigd: de regel kon niet meer worden gevonden.")
+        return
+      # The instance ids are content hashes: the rule edit re-minted EVERY
+      # occurrence's id, and every group holding ANY of them must follow —
+      # re-pointing only the edited occurrence leaves its sibling
+      # occurrences stale (they escape the group rollup: the owner's
+      # doubling report). t.id is among the remaps.
+      for old_id, new_occurrence_id in remaps:
+        repoint_member(old_id, new_occurrence_id)
+      self.dismiss(new_id or t.id)
+      return
+    if choice == "2":
+      from financials.groups import repoint_member
+      from financials.recurrence_cli import except_occurrence
+
+      new_id = except_occurrence(
+        rule_hit, occurrence_date, iso_date, description, category, amount
+      )
+      if new_id is None:
+        self._error("Niet gewijzigd: de expected-rij kon niet worden opgeslagen.")
+        return
+      repoint_member(t.id, new_id)
+      self.dismiss(new_id)
+      return
+    # None (esc/annuleer): the dialog stays as it was — the walk is
+    # still open on the same fields (no forced dismiss).
+    return

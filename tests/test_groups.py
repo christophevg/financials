@@ -102,6 +102,30 @@ def test_next_id_takes_highest(tmp_path, monkeypatch):
   assert groups_mod._next_id(groups) == "g0006"
 
 
+def test_repoint_member_updates_every_group_holding_it(tmp_path, monkeypatch):
+  _isolate(tmp_path, monkeypatch)
+  save_groups(
+    [
+      Group(id="g0001", label="A", members=["r:aaaa", "e9001"]),
+      Group(id="g0002", label="B", members=["r:aaaa"]),
+      Group(id="g0003", label="C", members=["e9002"]),  # untouched
+    ]
+  )
+  changed = groups_mod.repoint_member("r:aaaa", "r:bbbb")
+  assert changed == 2
+  groups = load_groups()
+  assert groups[0].members == ["r:bbbb", "e9001"]
+  assert groups[1].members == ["r:bbbb"]
+  assert groups[2].members == ["e9002"]
+
+
+def test_repoint_member_unknown_id_changes_nothing(tmp_path, monkeypatch):
+  _isolate(tmp_path, monkeypatch)
+  save_groups([Group(id="g0001", label="A", members=["e9001"])])
+  assert groups_mod.repoint_member("r:aaaa", "r:bbbb") == 0
+  assert load_groups()[0].members == ["e9001"]
+
+
 def test_find_group_prefix(tmp_path, monkeypatch):
   _isolate(tmp_path, monkeypatch)
   save_groups([Group(id="g0001", label="Mastercard"), Group(id="g0002", label="Visa")])

@@ -92,8 +92,22 @@ tracked files — source, tests, docs, scripts, and commit messages.
   display:none filter bar and an invisible focused Input swallowed
   every keypress); a save dispatches the family through the CLI cores
   (cmd_update / _move_to_expected / _commit_expected / commit_instance);
+  a FUTURE rule instance's save opens the `FutureInstanceChoice` modal
+  (CLI parity with `edit <r-id>`'s future menu: `1` = the rule takes the
+  form's desc/cat/amount via `recurrence_cli.apply_rule_fields`, `2` =
+  this occurrence leaves the rule via `except_occurrence` (expected row
+  + instance-date exemption), esc = back to the form; a date-only rule
+  choice is a no-op note. The rule path re-points by REMAPS:
+  `apply_rule_fields` returns (rc, new-id, (old,new) pair per projected
+  occurrence) — the id is a content hash over the rule body, so ONE edit
+  re-mints EVERY instance id; re-pointing siblings too keeps group
+  members inside the rollup (re-pointing only the edited occurrence let
+  stale siblings escape and double — owner-reported). `except_occurrence`
+  re-points only the edited occurrence (correct: others keep their ids)),
   Esc or unchanged submit touches nothing. `C` = same form in
-  confirm-mode. `a` opens the `AddScreen` form (`tui/add.py`): native
+  confirm-mode (a confirmed date ahead of today stays refused for
+  landed rows — an actual never lies ahead). `a` opens the `AddScreen`
+  form (`tui/add.py`): native
   widgets whose RULES are imported from the CLI modules
   (entry._validate / commands.projected_checking / cmd_add /
   expected.add_expected) — same dispatch as the CLI (future date →

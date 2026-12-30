@@ -745,6 +745,114 @@ def _occurrence_exception_loop(
   )
 
 
+def apply_rule_fields(
+  rule_hit: Recurrence,
+  occurrence_date: date,
+  description: str,
+  category: str,
+  amount: float,
+) -> tuple[int, str | None, list[tuple[str, str]]]:
+  """Edit-core behind the TUI's future-instance "de regel" choice (the
+  form's desc/cat/amount applied to the rule; DATE not among them — a
+  rule's dates come from its frequency+start, which stay untouched). All
+  rules content-matching (description, category) move together — the same
+  discipline the exception-recording paths use. Returns (0,
+  new-instance-id, remaps) — the id is a content hash, so the edit
+  re-mints EVERY occurrence's id: `remaps` carries the full (old, new)
+  id pair per projected occurrence of THE edited rule (matched on
+  frequency/day/month — twin rules keep their own ids), so the caller
+  can re-point every group holding ANY of them (an edited occurrence's
+  re-point alone leaves sibling occurrences stale and they escape the
+  group rollup). Committed occurrences are real journal rows — their
+  ids never re-mint and need no remap. Or (2, None, []) when no rule
+  matched (the rule disappeared under the form)."""
+  rules = load_recurrences()
+  hits = [
+    rule
+    for rule in rules
+    if rule.description == rule_hit.description and rule.category == rule_hit.category
+  ]
+  if not hits:
+    console.print("[red]Niet gewijzigd: de regel kon niet meer worden gevonden.[/red]")
+    return 2, None, []
+  twin = next(
+    (
+      rule
+      for rule in hits
+      if rule.frequency == rule_hit.frequency
+      and rule.day == rule_hit.day
+      and rule.month == rule_hit.month
+    ),
+    hits[0],
+  )
+  from financials.ledger_view import _anchor_row, view_rows
+  from financials.recurrences import _instances_for, instance_id
+
+  today = TODAY()
+  anchor = _anchor_row(view_rows(), today)
+  window_start = (
+    date.fromisoformat(anchor.date) - timedelta(days=RULE_LOOKBACK_DAYS)
+    if anchor
+    else today - timedelta(days=RULE_LOOKBACK_DAYS)
+  )
+  window_end = today + timedelta(days=400)
+  occurrences = _instances_for(twin, window_start, window_end)
+  old_ids = {instance_id(twin, occurrence): occurrence for occurrence in occurrences}
+  for rule in hits:
+    rule.description = description
+    rule.category = category
+    rule.amount = amount
+  save_recurrences(rules)
+  remaps = []
+  for old_id, occurrence in old_ids.items():
+    occurrence_new_id = instance_id(twin, occurrence)
+    if occurrence_new_id != old_id:
+      remaps.append((old_id, occurrence_new_id))
+  return 0, instance_id(twin, occurrence_date), remaps
+
+
+def except_occurrence(
+  rule_hit: Recurrence,
+  occurrence_date: date,
+  iso_date: str,
+  description: str,
+  category: str,
+  amount: float,
+) -> str | None:
+  """Exception-core behind "alleen deze instantie" (CLI future menu and
+  the TUI modal alike): this occurrence leaves the rule — an expected
+  row with the caller's values and the INSTANCE date exempted from the
+  rule, so only the exception shows now. Returns the new e#### id, None
+  on refusal (add_expected's rc surfaced as an error print)."""
+  from financials.expected import add_expected
+
+  created = add_expected(
+    iso_date=iso_date,
+    description=description,
+    category=category,
+    amount=amount,
+  )
+  if created != 0:
+    console.print("[red]Niet gewijzigd: de expected-rij kon niet worden opgeslagen.[/red]")
+    return None
+  # Re-LOAD the rules fresh: rule_hit belongs to the scan's list; a second
+  # load_recurrences() call yields distinct objects, so identity
+  # (rule is rule_hit) would never fire — match on content instead.
+  rules = load_recurrences()
+  for rule in rules:
+    if rule.description == rule_hit.description and rule.category == rule_hit.category:
+      rule.exceptions = sorted(set(rule.exceptions) | {occurrence_date.isoformat()})
+  save_recurrences(rules)
+  # The just-saved row's id: expected-store lookup by date+description
+  # (the same date+description identification the TUI's resolvers use).
+  from financials.model import load_expected
+
+  for row in load_expected():
+    if row.date == iso_date and row.description == description.strip():
+      return row.id or None
+  return None
+
+
 def edit_occurrence(entry_id: str) -> int:
   """Edit a projected rule instance by its r:-hash id. A LANDED instance
   (date <= today) offers: (1) edit the RULE or (2) confirm THIS instance
@@ -787,25 +895,16 @@ def edit_occurrence(entry_id: str) -> int:
     if edited is None:
       console.print("[dim]Geannuleerd — niets gewijzigd.[/dim]")
       return 2
-    from financials.expected import add_expected
-
-    created = add_expected(
+    created = except_occurrence(
+      rule_hit,
+      occurrence_date,
       iso_date=edited.start or occurrence_date.isoformat(),
       description=edited.description,
       category=edited.category,
       amount=edited.amount,
     )
-    if created != 0:
-      return created
-    # exempt the original instance: only the exception shows now.
-    # Re-LOAD the rules fresh: rule_hit belongs to the scan's list; a
-    # second load_recurrences() call yields distinct objects, so identity
-    # (rule is rule_hit) would never fire — match on content instead.
-    rules = load_recurrences()
-    for rule in rules:
-      if rule.description == rule_hit.description and rule.category == rule_hit.category:
-        rule.exceptions = sorted(set(rule.exceptions) | {occurrence_date.isoformat()})
-    save_recurrences(rules)
+    if created is None:
+      return 2
     console.print(
       "[green]Instantie vervangen door een expected-uitzondering; de regel "
       "blijft de overige maanden draaien.[/green]"
