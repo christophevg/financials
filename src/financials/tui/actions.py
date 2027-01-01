@@ -12,7 +12,12 @@ toast / modal line. Confirm returns the id the cursor lands on.
 
 from __future__ import annotations
 
+import typing
+
 from datetime import date, timedelta
+
+if typing.TYPE_CHECKING:
+  from financials.groups import Group
 
 from financials.model import (
   STATUS_ACTUAL,
@@ -85,8 +90,8 @@ def resolve_row(entry_id: str) -> tuple[str, Transaction]:
   if entry_id.startswith("g") and entry_id[1:].isdigit():
     from financials.groups import find_group, load_groups
 
-    if find_group(load_groups(), entry_id) is not None:
-      return "group", _rollup_of_group(entry_id)
+    if (group := find_group(load_groups(), entry_id)) is not None:
+      return "group", _rollup_of_group(group)
 
   from financials.commands import command_journal
   from financials.journal import load_ledger
@@ -98,7 +103,7 @@ def resolve_row(entry_id: str) -> tuple[str, Transaction]:
   raise ActionError(f"Onbekende id: {entry_id}")
 
 
-def _rollup_of_group(group) -> Transaction:
+def _rollup_of_group(group: Group) -> Transaction:
   """The group's virtual rollup row (group_rollup over its resolveable
   members) — the row confirm multi-confirm acts on; delete/nudge refuse."""
   from financials.groups import group_rollup, resolve_member
