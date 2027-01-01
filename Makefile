@@ -110,13 +110,6 @@ adopt: run
 
 .PHONY: run report view add delete edit
 
-# tools
-
-size:
-	find src/ | grep "\.py$$" | xargs wc -l | sort -rn
-	find tests/ | grep "\.py$$" | xargs wc -l | sort -rn
-	find scripts/ | grep "\.py$$" | xargs wc -l | sort -rn
-
 # migration support
 
 migration-boostrap:
